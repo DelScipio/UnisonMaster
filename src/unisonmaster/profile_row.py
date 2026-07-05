@@ -1,0 +1,410 @@
+"""Folder-pair card: owns the unison QProcess and the watch supervisor."""
+
+import os
+import re
+import subprocess
+import time
+from html import escape
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtWidgets import (
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
+    QPushButton, QVBoxLayout,
+)
+
+from .conflicts import ConflictsDialog
+from .dialogs import IgnoresDialog, ProfileDialog
+from .unison_cmd import cleanup_wrapper, common_args, process_env_and_sshcmd, roots
+
+# transfer progress lines rewritten in place by unison, e.g.
+#   5% 0/1 (139 MiB of 2.38 GiB) 2.4 MiB/s 00:13:30 ETA
+_PROGRESS_RE = re.compile(r"^\s*(\d{1,3})%\s+(.*\bETA)\s*$")
+
+# chatter hidden from the log so only per-file lines and results remain
+_NOISE_SNIPPETS = (
+    "Contacting server",
+    "Connected [",
+    "Looking for changes",
+    "Waiting for changes from server",
+    "Reconciling changes",
+    "Propagating updates",
+    "started propagating changes",
+    "finished propagating changes",
+    "Saving synchronizer state",
+    "[BGN]",
+)
+
+if TYPE_CHECKING:
+    from .main_window import MainWindow
+
+
+class ProfileRow(QFrame):
+    """List card: description + Ignores / Sync / Watch / Edit / Delete buttons."""
+
+    def __init__(self, main: "MainWindow", profile: dict):
+        super().__init__()
+        self.main = main
+        self.profile = profile
+        self.process: QProcess | None = None
+        self._askpass_file: str | None = None
+        self._output_tail = ""
+        self._line_buf = ""
+        self._last_watch = False
+        self._stopping = False          # the user stopped the watch on purpose
+        self._poll_fallback = False     # no remote fsmonitor: periodic polling
+        self._restart_delay = 5         # auto-restart backoff (seconds)
+        self._start_time = 0.0
+        self.setObjectName("card")
+
+        self.local_label = QLabel()
+        self.remote_label = QLabel()
+        self.remote_label.setObjectName("subtle")
+        self.remote_label.setWordWrap(True)
+        self._refresh_label()
+
+        self.status = QLabel("●")
+        self.status.setToolTip("Idle")
+        self._set_status("idle")
+
+        self.ignores_btn = QPushButton("Ignores")
+        self.conflicts_btn = QPushButton("Conflicts")
+        self.conflicts_btn.setToolTip("Inspect files changed on both sides and pick a direction")
+        self.sync_btn = QPushButton("Sync")
+        self.sync_btn.setObjectName("accent")
+        self.watch_btn = QPushButton("Watch")
+        self.watch_btn.setCheckable(True)
+        self.watch_btn.setObjectName("watch")
+        edit_btn = QPushButton("Edit")
+        del_btn = QPushButton("Delete")
+        del_btn.setObjectName("danger")
+
+        self.ignores_btn.clicked.connect(self.edit_ignores)
+        self.conflicts_btn.clicked.connect(self.manage_conflicts)
+        self.sync_btn.clicked.connect(self.run_sync)
+        self.watch_btn.clicked.connect(self.toggle_watch)
+        edit_btn.clicked.connect(self.edit_profile)
+        del_btn.clicked.connect(self.delete_profile)
+
+        self.select_box = QCheckBox()
+        self.select_box.setToolTip("Include in 'selection' actions")
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        header.addWidget(self.select_box)
+        header.addWidget(self.status)
+        header.addWidget(self.local_label)
+        header.addStretch()
+
+        buttons_row = QHBoxLayout()
+        buttons_row.setSpacing(6)
+        buttons_row.addStretch()
+        for b in (self.ignores_btn, self.conflicts_btn, self.sync_btn,
+                  self.watch_btn, edit_btn, del_btn):
+            buttons_row.addWidget(b)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(6)
+        self.progress_bar.hide()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(6)
+        layout.addLayout(header)
+        layout.addWidget(self.remote_label)
+        layout.addWidget(self.progress_bar)
+        layout.addLayout(buttons_row)
+
+    def display_name(self) -> str:
+        return self.profile.get("name") or os.path.basename(self.profile["local"].rstrip("/"))
+
+    def _refresh_label(self):
+        p = self.profile
+        self.local_label.setText(f"<b>{escape(self.display_name())}</b>")
+        self.remote_label.setText(
+            f"{p['local']}  ⇄  ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}"
+        )
+
+    def _set_status(self, state: str):
+        colors = {"idle": "gray", "running": "orange", "watching": "green", "error": "red"}
+        tips = {"idle": "Idle", "running": "Syncing…",
+                "watching": "Watching for changes", "error": "Last attempt failed"}
+        self.status.setStyleSheet(f"color: {colors[state]}; font-size: 16px;")
+        self.status.setToolTip(tips[state])
+
+    # ---------- actions ----------
+
+    def edit_ignores(self):
+        dlg = IgnoresDialog(self, self.profile.get("ignores", []), self.profile["local"])
+        if dlg.exec():
+            self.profile["ignores"] = dlg.ignores()
+            self.main.persist()
+
+    def manage_conflicts(self):
+        if self.process:
+            QMessageBox.information(
+                self, "Sync in progress",
+                "Stop the sync/watch for this pair before managing conflicts.\n"
+                "Unison locks the replicas while it is running.",
+            )
+            return
+        ConflictsDialog(self).exec()
+
+    def edit_profile(self):
+        dlg = ProfileDialog(self, self.profile)
+        if dlg.exec():
+            new = dlg.profile()
+            new["ignores"] = self.profile.get("ignores", [])
+            self.profile.clear()
+            self.profile.update(new)
+            self.main.persist()
+            self._refresh_label()
+
+    def delete_profile(self):
+        p = self.profile
+        extra = "\n\nThe active watch for this folder will be stopped." if self.watch_btn.isChecked() else ""
+        answer = QMessageBox.question(
+            self, "Delete synced folder",
+            f"Remove this pair from the list?\n\n{p['local']}\n⇄ "
+            f"ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}\n\n"
+            f"No files are deleted, only the configuration.{extra}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self.process:
+            self.watch_btn.setChecked(False)
+            self.stop()
+        self.main.remove_row(self)
+
+    def run_sync(self):
+        self._start_unison(watch=False)
+
+    def start_sync(self):
+        """Quiet sync for batch actions: skips if a process is already running."""
+        if self.process:
+            self.main.log(f"[{self.display_name()}] skipped: a process is already running.")
+            return
+        self._start_unison(watch=False)
+
+    def start_watch(self):
+        """Enable watch for batch actions, as if the button were clicked."""
+        if self.watch_btn.isChecked():
+            return
+        if self.process:
+            self.main.log(f"[{self.display_name()}] skipped: a process is already running.")
+            return
+        self.watch_btn.setChecked(True)
+        self.toggle_watch()
+
+    def stop_watch(self):
+        if self.watch_btn.isChecked():
+            self.watch_btn.setChecked(False)
+        self.stop()
+
+    def toggle_watch(self):
+        if self.watch_btn.isChecked():
+            self._stopping = False
+            self._restart_delay = 5
+            self._start_unison(watch=True)
+        else:
+            self.stop()
+
+    def stop(self):
+        self._stopping = True
+        if self.process:
+            self.process.terminate()
+            if not self.process.waitForFinished(3000):
+                self.process.kill()
+
+    # ---------- unison ----------
+
+    def _unison_args(self, watch: bool) -> list[str]:
+        # ssh://user@host:port//abs for absolute paths; single / for home-relative
+        args = (roots(self.profile)
+                + ["-batch", "-auto", "-prefer", "newer"]
+                + common_args(self.profile))
+        if watch:
+            args += ["-repeat", "30" if self._poll_fallback else "watch"]
+        return args
+
+    def _start_unison(self, watch: bool):
+        if self.process:
+            self.main.log(f"[{self.display_name()}] a process is already running.")
+            self.watch_btn.setChecked(watch)
+            return
+
+        proc = QProcess(self)
+        program = "unison"
+        args = self._unison_args(watch)
+
+        env, extra, wrapper = process_env_and_sshcmd(self.profile)
+        self._askpass_file = wrapper
+        args += extra
+
+        proc.setProcessEnvironment(env)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(lambda: self._on_output(proc))
+        proc.finished.connect(self._on_finished)
+        proc.errorOccurred.connect(self._on_error)
+
+        self._output_tail = ""
+        self._line_buf = ""
+        self._last_watch = watch
+        self._start_time = time.monotonic()
+        self.process = proc
+        self._set_status("watching" if watch else "running")
+        self.sync_btn.setEnabled(False)
+        self.main.log(f"$ unison {' '.join(args)}")
+        proc.start(program, args)
+
+    def _on_output(self, proc: QProcess):
+        text = bytes(proc.readAllStandardOutput()).decode(errors="replace")
+        self._output_tail = (self._output_tail + text)[-4000:]
+        # progress lines are rewritten in place with \r, so split on both
+        parts = re.split(r"\r\n|\r|\n", self._line_buf + text)
+        self._line_buf = parts.pop()
+        for line in parts:
+            self._handle_line(line)
+
+    def _handle_line(self, line: str):
+        m = _PROGRESS_RE.match(line)
+        if m:
+            self._report_progress(min(int(m.group(1)), 100), m.group(2).strip())
+            return
+        s = line.strip()
+        if not s:
+            return
+        if s.split() == ["local", "remote"]:  # reconcile column header
+            return
+        if any(k in s for k in _NOISE_SNIPPETS):
+            if "Waiting for changes from server" in s:
+                self._clear_progress()  # watch burst finished
+            return
+        if "Synchronization complete" in s or "Nothing to do" in s:
+            self._clear_progress()
+        self.main.log(line, raw=True)
+
+    def _report_progress(self, pct: int, detail: str):
+        self.progress_bar.setValue(pct)
+        self.progress_bar.setToolTip(detail)
+        if not self.progress_bar.isVisible():
+            self.progress_bar.show()
+        self.main.report_progress(self, pct, detail)
+
+    def _clear_progress(self):
+        self.progress_bar.hide()
+        self.progress_bar.setValue(0)
+        self.main.report_progress(self, None, "")
+
+    def _on_error(self, error: QProcess.ProcessError):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.main.log("ERROR: could not run 'unison'. Is it installed?")
+            self._cleanup(failed=True)
+            self.watch_btn.setChecked(False)
+
+    def _on_finished(self, code: int, _status):
+        if self._line_buf:
+            self._handle_line(self._line_buf)
+            self._line_buf = ""
+        self.main.log(f"[{self.display_name()}] unison exited (code {code}).")
+        tail = self._output_tail
+        was_watch = self._last_watch
+        self._cleanup(failed=code != 0)
+
+        if code != 0 and ("Host key verification failed" in tail
+                          or "IDENTIFICATION HAS CHANGED" in tail
+                          or ("Host key for" in tail and "has changed" in tail)):
+            self.watch_btn.setChecked(False)
+            self._offer_hostkey_fix()
+            return
+
+        if not (was_watch and self.watch_btn.isChecked() and not self._stopping):
+            if was_watch:
+                self.watch_btn.setChecked(False)
+            return
+
+        # daemon mode: the watch must stay alive while the button is on
+        if "No file monitoring helper program found" in tail and not self._poll_fallback:
+            self._poll_fallback = True
+            self.main.log(
+                "WARNING: 'unison-fsmonitor' is missing (on the server or locally), so instant "
+                "watch mode is unavailable. Falling back to polling every 30 s. For instant "
+                "watching, install unison (with unison-fsmonitor) on both sides."
+            )
+            self._start_unison(watch=True)
+            return
+
+        ran = time.monotonic() - self._start_time
+        delay = 5 if ran > 120 else self._restart_delay
+        self._restart_delay = 5 if ran > 120 else min(self._restart_delay * 2, 60)
+        self.main.log(f"[{self.display_name()}] watch interrupted; retrying in {delay} s…")
+        self._set_status("watching")
+        QTimer.singleShot(delay * 1000, self._restart_watch)
+
+    def _restart_watch(self):
+        if self._stopping or not self.watch_btn.isChecked():
+            self._set_status("idle")
+            return
+        if self.process:  # a manual Sync is running; wait for it to finish
+            QTimer.singleShot(10_000, self._restart_watch)
+            return
+        self._start_unison(watch=True)
+
+    def _hostkey_spec(self) -> str:
+        p = self.profile
+        return f"[{p['host']}]:{p['port']}" if p["port"] != 22 else p["host"]
+
+    def _offer_hostkey_fix(self):
+        spec = self._hostkey_spec()
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Server host key has changed")
+        box.setText(
+            f"SSH refused the connection because the key for <b>{spec}</b> no longer "
+            "matches the one saved in known_hosts."
+        )
+        box.setInformativeText(
+            "This is normal if the server or container was reinstalled/recreated, "
+            "but it can also indicate a man-in-the-middle (MITM) attack. "
+            "Continue only if you know why the key changed.\n\n"
+            f"This will run: ssh-keygen -R \"{spec}\" (backup kept in known_hosts.old)."
+        )
+        retry_btn = box.addButton("Clean key and retry", QMessageBox.ButtonRole.AcceptRole)
+        clean_btn = box.addButton("Clean key only", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked not in (retry_btn, clean_btn):
+            return
+        try:
+            result = subprocess.run(
+                ["ssh-keygen", "-R", spec], capture_output=True, text=True, timeout=15
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.main.log(f"ERROR running ssh-keygen: {exc}")
+            return
+        out = (result.stdout + result.stderr).strip()
+        if out:
+            self.main.log(out)
+        if result.returncode != 0:
+            self.main.log(f"ssh-keygen -R failed (code {result.returncode}).")
+            return
+        self.main.log(f"Old key for {spec} removed from known_hosts.")
+        if clicked is retry_btn:
+            self._start_unison(watch=self._last_watch)
+            if self._last_watch:
+                self.watch_btn.setChecked(True)
+
+    def _cleanup(self, failed: bool):
+        cleanup_wrapper(self._askpass_file)
+        self._askpass_file = None
+        self._clear_progress()
+        if self.process:
+            self.process.deleteLater()
+            self.process = None
+        self.sync_btn.setEnabled(True)
+        self._set_status("error" if failed else "idle")
