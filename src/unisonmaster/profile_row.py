@@ -21,10 +21,13 @@ from .unison_cmd import cleanup_wrapper, common_args, process_env_and_sshcmd, ro
 #   5% 0/1 (139 MiB of 2.38 GiB) 2.4 MiB/s 00:13:30 ETA
 _PROGRESS_RE = re.compile(r"^\s*(\d{1,3})%\s+(.*\bETA)\s*$")
 
+# scan spinner rewritten in place during "Looking for changes", e.g.
+#   \ GammaSegmenter/RawSets/_consumed/bs80k_wholebody/headANT/1909.jpg
+_SPINNER_RE = re.compile(r"^[\\|/-] ")
+
 # chatter hidden from the log so only per-file lines and results remain
 _NOISE_SNIPPETS = (
     "Contacting server",
-    "Connected [",
     "Looking for changes",
     "Waiting for changes from server",
     "Reconciling changes",
@@ -32,6 +35,7 @@ _NOISE_SNIPPETS = (
     "started propagating changes",
     "finished propagating changes",
     "Saving synchronizer state",
+    "Sleeping for",
     "[BGN]",
 )
 
@@ -56,6 +60,12 @@ class ProfileRow(QFrame):
         self._restart_delay = 5         # auto-restart backoff (seconds)
         self._start_time = 0.0
         self.setObjectName("card")
+
+        # single supervisor timer: rescheduling replaces any pending retry,
+        # so a watch can never spawn two concurrent restart loops
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(self._restart_watch)
 
         self.local_label = QLabel()
         self.remote_label = QLabel()
@@ -128,9 +138,12 @@ class ProfileRow(QFrame):
         )
 
     def _set_status(self, state: str):
-        colors = {"idle": "gray", "running": "orange", "watching": "green", "error": "red"}
-        tips = {"idle": "Idle", "running": "Syncing…",
-                "watching": "Watching for changes", "error": "Last attempt failed"}
+        colors = {"idle": "gray", "connect": "deepskyblue", "running": "orange",
+                  "watching": "green", "retry": "#f0a24b", "error": "red"}
+        tips = {"idle": "Idle", "connect": "Connecting…", "running": "Syncing…",
+                "watching": "Watching for changes",
+                "retry": "Connection lost — retrying",
+                "error": "Last attempt failed"}
         self.status.setStyleSheet(f"color: {colors[state]}; font-size: 16px;")
         self.status.setToolTip(tips[state])
 
@@ -193,6 +206,7 @@ class ProfileRow(QFrame):
     def start_watch(self):
         """Enable watch for batch actions, as if the button were clicked."""
         if self.watch_btn.isChecked():
+            self.main.log(f"[{self.display_name()}] already watching.")
             return
         if self.process:
             self.main.log(f"[{self.display_name()}] skipped: a process is already running.")
@@ -215,6 +229,7 @@ class ProfileRow(QFrame):
 
     def stop(self):
         self._stopping = True
+        self._retry_timer.stop()
         if self.process:
             self.process.terminate()
             if not self.process.waitForFinished(3000):
@@ -256,8 +271,9 @@ class ProfileRow(QFrame):
         self._last_watch = watch
         self._start_time = time.monotonic()
         self.process = proc
-        self._set_status("watching" if watch else "running")
+        self._set_status("connect")
         self.sync_btn.setEnabled(False)
+        self._retry_timer.stop()  # this start supersedes any pending retry
         self.main.log(f"$ unison {' '.join(args)}")
         proc.start(program, args)
 
@@ -280,12 +296,29 @@ class ProfileRow(QFrame):
             return
         if s.split() == ["local", "remote"]:  # reconcile column header
             return
+        if _SPINNER_RE.match(s):
+            return
+        if "Connected [" in s:
+            self._set_status("running")  # connection is up, scanning/syncing
+            self.main.log(line, raw=True)
+            return
         if any(k in s for k in _NOISE_SNIPPETS):
             if "Waiting for changes from server" in s:
                 self._clear_progress()  # watch burst finished
+                if self._last_watch and self.process:
+                    self._set_status("watching")
             return
-        if "Synchronization complete" in s or "Nothing to do" in s:
+        if "Nothing to do" in s:
             self._clear_progress()
+            if self._last_watch and self.process:
+                self._set_status("watching")
+                return  # idle poll round, don't repeat this every 30 s
+            self.main.log(line, raw=True)
+            return
+        if "Synchronization complete" in s:
+            self._clear_progress()
+            if self._last_watch and self.process:
+                self._set_status("watching")  # poll round done, watch is live
         self.main.log(line, raw=True)
 
     def _report_progress(self, pct: int, detail: str):
@@ -342,15 +375,15 @@ class ProfileRow(QFrame):
         delay = 5 if ran > 120 else self._restart_delay
         self._restart_delay = 5 if ran > 120 else min(self._restart_delay * 2, 60)
         self.main.log(f"[{self.display_name()}] watch interrupted; retrying in {delay} s…")
-        self._set_status("watching")
-        QTimer.singleShot(delay * 1000, self._restart_watch)
+        self._set_status("retry")
+        self._retry_timer.start(delay * 1000)
 
     def _restart_watch(self):
         if self._stopping or not self.watch_btn.isChecked():
             self._set_status("idle")
             return
         if self.process:  # a manual Sync is running; wait for it to finish
-            QTimer.singleShot(10_000, self._restart_watch)
+            self._retry_timer.start(10_000)
             return
         self._start_unison(watch=True)
 

@@ -21,6 +21,7 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 - **Transfer progress** — unison's `%`/ETA output is parsed into a slim per-card progress bar plus a status bar at the bottom that cycles between all active syncs every few seconds; the log stays clean (files only, no progress spam or blank lines).
 - **Conflict manager** — per-pair *Conflicts* button scans the pair without propagating anything, lists files changed on both sides with local/remote modification times (newest highlighted), and resolves each file — or all of them — in either direction (`local ➜ remote` / `remote ➜ local`).
 - **Ignore patterns** — free-form editor in native Unison syntax (`Name`, `Path`, `Regex`) plus a wizard with live preview, wildcard help, file/folder pickers, and one-click presets (`.git`, `node_modules`, `__pycache__`, …).
+- **Ignore packs** — browse the [github/gitignore](https://github.com/github/gitignore) template database (~300 templates: Python, Node, Rust, IDEs, OSes, …) with search-as-you-type, preview each template converted to Unison syntax, and insert it in one click; templates are cached for a week so it also works offline (negations `!` and `a/**/b` globs are skipped and reported, since `-ignore` can't express them).
 - **Batch actions** — smart toolbar buttons that act on the checked selection, or on everything when nothing is selected; select/deselect all; stop all.
 - **Host key changes** — detects the classic `Host key verification failed` after a server rebuild and offers to clean the stale `known_hosts` entry (`ssh-keygen -R`) and retry, with an explicit MITM warning.
 - **Password or key auth** — SSH keys by default; optional password auth via `sshpass` (passed through the `SSHPASS` environment variable, never on the command line).
@@ -90,7 +91,16 @@ ControlMaster sockets live in `$XDG_RUNTIME_DIR/unisonmaster` (fallback: `~/.con
 
 ## Configuration
 
-Profiles are stored in `~/.config/UnisonMaster/profiles.json` (chmod `600`, since it may contain passwords); global transfer settings in `~/.config/UnisonMaster/settings.json`. Unison keeps its own replica state in `~/.unison/`.
+Everything lives in `~/.config/UnisonMaster/`:
+
+| File | Contents |
+|---|---|
+| `profiles.json` | folder pairs (local path, host, user, port, ignores, …) — chmod `600`, since it may contain passwords |
+| `settings.json` | global transfer settings (compression, ciphers, parallel transfers, large-file resume) — created the first time you save the *Settings* dialog; until then built-in defaults apply |
+| `check.svg` | generated stylesheet asset, not user configuration |
+| `gitignore/` | cached github/gitignore catalog and templates for the ignore packs (refreshed weekly, works offline once populated) |
+
+Outside that directory: Unison keeps its own replica state in `~/.unison/`, and the temporary SSH ControlMaster sockets go to `$XDG_RUNTIME_DIR/unisonmaster/` (fallback: `~/.config/UnisonMaster/sockets/`).
 
 > **Security note:** prefer SSH key authentication and leave the password field empty. Stored passwords are kept in plain text in the config file, readable only by your user.
 
@@ -110,7 +120,8 @@ src/unisonmaster/
 ├── style.py        # dark theme (QSS)
 ├── unison_cmd.py   # shared unison/ssh command builders (roots, flags, sshpass)
 ├── dialogs.py      # ProfileDialog, IgnoresDialog
-├── wizard.py       # IgnoreWizardDialog (ignore pattern builder)
+├── wizard.py       # IgnoreWizardDialog + IgnorePacksDialog (ignore builders)
+├── gitignore_db.py # github/gitignore catalog: fetch, cache, convert to Unison
 ├── conflicts.py    # ConflictsDialog — scan, list and resolve conflicts
 ├── profile_row.py  # ProfileRow card — owns the unison QProcess + watch supervisor
 ├── main_window.py  # MainWindow — toolbar, pair list, log console, progress status bar

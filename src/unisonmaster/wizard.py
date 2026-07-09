@@ -6,9 +6,103 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton, QRadioButton,
-    QVBoxLayout,
+    QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit,
+    QPushButton, QRadioButton, QVBoxLayout,
 )
+
+from .gitignore_db import GitignoreDB, convert
+
+
+class IgnorePacksDialog(QDialog):
+    """Browse github/gitignore templates and preview them as Unison patterns."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Ignore packs (github/gitignore)")
+        self.resize(680, 440)
+        self._names: list[str] = []
+        self._patterns: list[str] = []
+        self._current = ""
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Type to search — python, node, rust…")
+        self.search_edit.textChanged.connect(self._filter)
+
+        self.template_list = QListWidget()
+        self.template_list.currentTextChanged.connect(self._select)
+
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setPlaceholderText("Select a template to preview its patterns")
+
+        self.status_label = QLabel("Loading template catalog…")
+        self.status_label.setObjectName("subtle")
+        self.status_label.setWordWrap(True)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.insert_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.insert_btn.setText("Insert")
+        self.insert_btn.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        panes = QHBoxLayout()
+        panes.addWidget(self.template_list, stretch=2)
+        panes.addWidget(self.preview, stretch=3)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.search_edit)
+        layout.addLayout(panes, stretch=1)
+        layout.addWidget(self.status_label)
+        layout.addWidget(buttons)
+
+        self.db = GitignoreDB(self)
+        self.db.index_ready.connect(self._on_index)
+        self.db.index_error.connect(self.status_label.setText)
+        self.db.template_ready.connect(self._on_template)
+        self.db.template_error.connect(lambda _n, msg: self.status_label.setText(msg))
+        self.db.fetch_index()
+
+    def patterns(self) -> list[str]:
+        return list(self._patterns)
+
+    def _on_index(self, names: list[str]):
+        self._names = names
+        self.status_label.setText(f"{len(names)} templates available.")
+        self._filter(self.search_edit.text())
+
+    def _filter(self, text: str):
+        needle = text.strip().lower()
+        self.template_list.clear()
+        self.template_list.addItems(
+            [n for n in self._names if needle in n.lower()] if needle else self._names
+        )
+
+    def _select(self, name: str):
+        self._patterns = []
+        self.insert_btn.setEnabled(False)
+        if not name:
+            self.preview.clear()
+            return
+        self._current = name
+        self.preview.setPlainText("Loading…")
+        self.db.fetch_template(name)
+
+    def _on_template(self, name: str, text: str):
+        if name != self._current:
+            return  # a newer selection superseded this fetch
+        patterns, negations, unsupported = convert(text)
+        self._patterns = patterns
+        self.preview.setPlainText("\n".join(patterns))
+        self.insert_btn.setEnabled(bool(patterns))
+        parts = [f"{name}: {len(patterns)} patterns"]
+        if negations:
+            parts.append(f"{negations} negations (!) skipped")
+        if unsupported:
+            parts.append(f"{unsupported} unsupported skipped")
+        self.status_label.setText(" · ".join(parts))
 
 
 class IgnoreWizardDialog(QDialog):
@@ -81,6 +175,16 @@ class IgnoreWizardDialog(QDialog):
         # --- presets ---
         presets_label = QLabel("Common (one click to add):")
         presets_label.setObjectName("subtle")
+        packs_btn = QPushButton("Packs…")
+        packs_btn.setToolTip(
+            "Add a whole pack from the github/gitignore template database "
+            "(Python, Node, Rust, …), converted to Unison syntax"
+        )
+        packs_btn.clicked.connect(self._open_packs)
+        presets_header = QHBoxLayout()
+        presets_header.addWidget(presets_label)
+        presets_header.addStretch()
+        presets_header.addWidget(packs_btn)
         presets_rows = QVBoxLayout()
         presets_rows.setSpacing(6)
         per_row = 5
@@ -119,7 +223,7 @@ class IgnoreWizardDialog(QDialog):
         layout.addLayout(value_row)
         layout.addWidget(self.help_label)
         layout.addLayout(preview_row)
-        layout.addWidget(presets_label)
+        layout.addLayout(presets_header)
         layout.addLayout(presets_rows)
         layout.addLayout(list_header)
         layout.addWidget(self.pattern_list)
@@ -171,6 +275,12 @@ class IgnoreWizardDialog(QDialog):
             self.value_edit.setText(rel)
         else:
             self.value_edit.setText(os.path.basename(path))
+
+    def _open_packs(self):
+        dlg = IgnorePacksDialog(self)
+        if dlg.exec():
+            for pattern in dlg.patterns():
+                self._add_pattern(pattern)
 
     # --- staging list ---
 
