@@ -148,3 +148,74 @@ def test_nothing_to_do_is_logged_for_manual_sync(row):
     row._last_watch = False
     row._handle_line("Nothing to do: replicas have not changed since last sync.")
     assert any("Nothing to do" in line for line in row.main.lines)
+
+
+# ---------- backoff & fsmonitor fallback ----------
+
+
+def test_backoff_doubles_and_caps_at_60(row):
+    delays = []
+    for _ in range(6):
+        _fail_watch_process(row)          # fast failure (ran < 120 s)
+        delays.append(row._retry_timer.interval() // 1000)
+        row._retry_timer.stop()
+    assert delays == [5, 10, 20, 40, 60, 60]
+
+
+def test_backoff_resets_after_healthy_run(row):
+    for _ in range(3):
+        _fail_watch_process(row)          # escalate the backoff to 40 s
+        row._retry_timer.stop()
+    row.watch_btn.setChecked(True)
+    row._last_watch = True
+    row._stopping = False
+    row._start_time = time.monotonic() - 300   # ran > 120 s: healthy run
+    row.process = QProcess(row)
+    row._on_finished(1, None)
+    assert row._retry_timer.interval() == 5000  # back to the 5 s floor
+    assert row._restart_delay == 5
+    row._retry_timer.stop()
+
+
+def test_fsmonitor_fallback_restarts_immediately_in_poll_mode(row):
+    starts = []
+    row._start_unison = lambda watch: starts.append(watch)
+    row.watch_btn.setChecked(True)
+    row._last_watch = True
+    row._stopping = False
+    row._start_time = time.monotonic()
+    row._output_tail = "Fatal error: No file monitoring helper program found"
+    row.process = QProcess(row)
+    row._on_finished(3, None)
+    assert row._poll_fallback is True
+    assert starts == [True]               # instant restart, no backoff wait
+    assert not row._retry_timer.isActive()
+
+
+def test_fsmonitor_fallback_triggers_only_once(row):
+    starts = []
+    row._start_unison = lambda watch: starts.append(watch)
+    row._poll_fallback = True             # fallback already engaged
+    row.watch_btn.setChecked(True)
+    row._last_watch = True
+    row._stopping = False
+    row._start_time = time.monotonic()
+    row._output_tail = "Fatal error: No file monitoring helper program found"
+    row.process = QProcess(row)
+    row._on_finished(3, None)
+    assert starts == []                   # second time: normal retry path
+    assert row._retry_timer.isActive()
+    row._retry_timer.stop()
+
+
+def test_poll_fallback_switches_repeat_flag(row, monkeypatch, tmp_path):
+    import unisonmaster.unison_cmd as uc
+    from unisonmaster.config import DEFAULT_SETTINGS
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(uc, "load_settings", lambda: dict(DEFAULT_SETTINGS))
+    row._poll_fallback = False
+    assert row._unison_args(watch=True)[-2:] == ["-repeat", "watch"]
+    row._poll_fallback = True
+    assert row._unison_args(watch=True)[-2:] == ["-repeat", "30"]
+    assert "-repeat" not in row._unison_args(watch=False)
