@@ -109,6 +109,7 @@ Outside that directory: Unison keeps its own replica state in `~/.unison/`, and 
 ```bash
 .venv/bin/pip install -e .        # editable install
 .venv/bin/python -m unisonmaster  # run from source
+.venv/bin/python -m pytest        # run the test suite (headless)
 ```
 
 Project layout (src layout, no dependencies beyond PySide6):
