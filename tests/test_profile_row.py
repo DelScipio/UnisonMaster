@@ -38,7 +38,7 @@ def row(qapp):
     main = StubMain()
     r = ProfileRow(main, dict(PROFILE))
     yield r
-    r._retry_timer.stop() if hasattr(r, "_retry_timer") else None
+    r._retry_timer.stop()
     r.deleteLater()
 
 

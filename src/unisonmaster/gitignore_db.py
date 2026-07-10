@@ -1,6 +1,7 @@
 """Fetch github/gitignore templates and convert them to Unison ignore syntax."""
 
 import json
+import os
 import time
 
 from PySide6.QtCore import QObject, QUrl, Signal
@@ -71,8 +72,11 @@ class GitignoreDB(QObject):
     def fetch_index(self):
         cached, fresh = self._read_cache(INDEX_FILE)
         if cached is not None and fresh:
-            self.index_ready.emit(json.loads(cached))
-            return
+            names = self._parse_index(cached)
+            if names is not None:
+                self.index_ready.emit(names)
+                return
+            cached = None  # corrupt cache: treat as absent, refetch
         reply = self._get(INDEX_URL)
         reply.finished.connect(lambda: self._on_index(reply, cached))
 
@@ -88,14 +92,23 @@ class GitignoreDB(QObject):
                 self._write_cache(INDEX_FILE, json.dumps(names))
                 self.index_ready.emit(names)
                 return
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
                 pass  # malformed response: fall back to the cache
-        if cached is not None:  # stale cache beats no catalog
-            self.index_ready.emit(json.loads(cached))
+        names = self._parse_index(cached) if cached is not None else None
+        if names is not None:  # stale cache beats no catalog
+            self.index_ready.emit(names)
         else:
             self.index_error.emit(
                 "Could not download the template catalog: " + reply.errorString()
             )
+
+    @staticmethod
+    def _parse_index(cached: str) -> list | None:
+        """Parse a cached index payload; None if it's corrupt/unusable."""
+        try:
+            return json.loads(cached)
+        except (ValueError, TypeError):
+            return None
 
     # ---------- templates ----------
 
@@ -141,6 +154,8 @@ class GitignoreDB(QObject):
     def _write_cache(path, content: str):
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+            tmp_path = path.with_name(path.name + f".tmp{os.getpid()}")
+            tmp_path.write_text(content)
+            os.replace(tmp_path, path)
         except OSError:
             pass  # cache is best-effort
