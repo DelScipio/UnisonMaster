@@ -14,7 +14,10 @@ from PySide6.QtWidgets import (
 )
 
 from .conflicts import ConflictsDialog
-from .deletion_guard import DeletionsDialog, deletion_direction, skipped_deletion_path
+from .deletion_guard import (
+    DeletionsDialog, deletion_direction, is_replica_wipe, offer_wipe_recovery,
+    skipped_deletion_path,
+)
 from .dialogs import IgnoresDialog, ProfileDialog
 from .unison_cmd import (
     cleanup_wrapper, common_args, deletion_guard_args, process_env_and_sshcmd, roots,
@@ -430,6 +433,14 @@ class ProfileRow(QFrame):
                           or ("Host key for" in tail and "has changed" in tail)):
             self.watch_btn.setChecked(False)
             self._offer_hostkey_fix()
+            return
+
+        if code != 0 and is_replica_wipe(tail):
+            # retrying would abort the same way forever: stop the watch and
+            # let the user decide what to do with the emptied replica
+            self.watch_btn.setChecked(False)
+            self._stopping = True
+            offer_wipe_recovery(self)
             return
 
         if not (was_watch and self.watch_btn.isChecked() and not self._stopping):

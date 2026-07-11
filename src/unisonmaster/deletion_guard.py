@@ -14,8 +14,8 @@ from html import escape
 
 from PySide6.QtCore import QProcess, Qt
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QPushButton,
-    QScrollArea, QVBoxLayout, QWidget,
+    QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMessageBox,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from .unison_cmd import cleanup_wrapper, common_args, process_env_and_sshcmd, roots
@@ -281,3 +281,50 @@ class DeletionsDialog(QDialog):
             self._proc.kill()
             self._proc.waitForFinished(1000)
         super().done(result)
+
+
+def offer_wipe_recovery(row):
+    """confirmbigdel aborted the sync: one replica root was completely
+    emptied.  Figure out which side survived and let the user re-populate
+    the emptied one, accept the wipe, or walk away."""
+    p = row.profile
+    try:
+        local_empty = not any(os.scandir(p["local"]))
+    except OSError:
+        local_empty = True
+    the_roots = roots(p)
+    wiped, survivor = ("local", the_roots[1]) if local_empty else ("remote", the_roots[0])
+
+    box = QMessageBox(row)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle("Replica emptied — sync aborted")
+    box.setText(
+        f"The <b>{wiped}</b> side of <b>{row.display_name()}</b> looks "
+        "completely emptied. Unison aborted before touching anything."
+    )
+    box.setInformativeText(
+        "This usually means the folder was deleted, a mount failed, or a "
+        "container/volume was recreated. Nothing has been synced.\n\n"
+        "You can copy everything back from the surviving side, accept the "
+        "wipe and empty the other side too, or do nothing for now."
+    )
+    restore_btn = box.addButton("Restore everything", QMessageBox.ButtonRole.AcceptRole)
+    delete_btn = box.addButton("Delete everything here too", QMessageBox.ButtonRole.DestructiveRole)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(restore_btn)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is restore_btn:
+        args = wipe_recovery_args(p, survivor)
+        row.main.log(f"[{row.display_name()}] restoring the {wiped} replica from {survivor}.")
+    elif clicked is delete_btn:
+        args = wipe_delete_all_args(p)
+        row.main.log(f"[{row.display_name()}] accepting the wipe: emptying the other side.")
+    else:
+        return
+
+    def _done(code: int):
+        ok = "finished" if code == 0 else f"failed (code {code})"
+        row.main.log(f"[{row.display_name()}] wipe recovery {ok}.")
+
+    run_unison_job(row, p, row.main, args, _done)

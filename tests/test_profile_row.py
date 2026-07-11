@@ -317,3 +317,32 @@ def test_deletions_handled_prunes_pending(row, monkeypatch):
     row.deletions_handled(["b.txt"])
     assert not row._pending_deletions
     assert row.pending_btn.isHidden()
+
+
+def test_wipe_abort_stops_watch_and_offers_recovery(row, monkeypatch):
+    import unisonmaster.profile_row as pr
+    offers = []
+    monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r: offers.append(r))
+    row.watch_btn.setChecked(True)
+    row._last_watch = True
+    row._stopping = False
+    row._start_time = time.monotonic()
+    row._output_tail = (
+        "The root of one of the replicas has been completely emptied.\nAborting...")
+    row.process = QProcess(row)
+    row._on_finished(3, None)
+    assert offers == [row]
+    assert not row.watch_btn.isChecked()      # watch stopped, no retry loop
+    assert not row._retry_timer.isActive()
+
+
+def test_wipe_abort_on_manual_sync_offers_recovery_without_watch_changes(row, monkeypatch):
+    import unisonmaster.profile_row as pr
+    offers = []
+    monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r: offers.append(r))
+    row._last_watch = False
+    row._output_tail = "has been completely emptied"
+    row.process = QProcess(row)
+    row._on_finished(3, None)
+    assert offers == [row]
+    assert not row._retry_timer.isActive()
