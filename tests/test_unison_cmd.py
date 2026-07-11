@@ -170,3 +170,18 @@ def test_wrapper_gives_ssh_a_private_stderr_description(settings, tmp_path):
 def test_cleanup_wrapper_tolerates_none_and_missing(settings):
     uc.cleanup_wrapper(None)
     uc.cleanup_wrapper("/nonexistent/wrapper.sh")  # must not raise
+
+
+def test_deletion_guard_on_by_default_covers_both_exact_roots(settings):
+    # the -nodeletion argument must match a root string verbatim,
+    # otherwise unison dies with "not uniquely identifying one of the
+    # current roots" (exit 3)
+    assert uc.deletion_guard_args(PROFILE) == [
+        "-nodeletion", "/home/x/Docs",
+        "-nodeletion", "ssh://dev@example:2222//srv/docs",
+    ]
+
+
+def test_deletion_guard_off_yields_no_flags(settings):
+    settings["deletion_guard"] = False
+    assert uc.deletion_guard_args(PROFILE) == []

@@ -69,6 +69,19 @@ def common_args(profile: dict) -> list[str]:
     return args
 
 
+def deletion_guard_args(profile: dict) -> list[str]:
+    """-nodeletion on both roots: unison never propagates a deletion by
+    itself; each held item is listed as a 'skipped: … (would delete …)'
+    line and the run exits 1.  The argument must match a root string
+    verbatim or unison aborts."""
+    if not load_settings()["deletion_guard"]:
+        return []
+    args: list[str] = []
+    for root in roots(profile):
+        args += ["-nodeletion", root]
+    return args
+
+
 def process_env_and_sshcmd(profile: dict) -> tuple[QProcessEnvironment, list[str], str]:
     """Environment plus a throwaway -sshcmd wrapper for every invocation.
 

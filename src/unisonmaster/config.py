@@ -15,6 +15,7 @@ DEFAULT_SETTINGS = {
     "max_threads": 20,              # unison -maxthreads (20 = unison default)
     "large_file_resume": False,     # -copythreshold → rsync, needs rsync both sides
     "large_file_threshold_mb": 100,
+    "deletion_guard": True,         # -nodeletion both roots + confirm dialog
 }
 
 
