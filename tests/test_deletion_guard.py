@@ -89,3 +89,21 @@ def test_wipe_delete_all_args_disables_confirmbigdel_once(settings):
     args = dg.wipe_delete_all_args(PROFILE)
     assert "-confirmbigdel=false" in args
     assert "-nodeletion" not in args
+
+
+def test_resolution_jobs_apply_is_one_run_without_force(settings):
+    deletions = {"f1.txt": "remote", "old/": "local"}
+    jobs = dg.resolution_jobs(PROFILE, deletions, "apply", ["f1.txt", "old/"])
+    assert len(jobs) == 1
+    assert "-force" not in jobs[0]
+    assert jobs[0].count("-path") == 2
+
+
+def test_resolution_jobs_restore_groups_by_direction(settings):
+    deletions = {"f1.txt": "remote", "f2.txt": "remote", "g.txt": "local"}
+    jobs = dg.resolution_jobs(
+        PROFILE, deletions, "restore", ["f1.txt", "f2.txt", "g.txt"])
+    forces = sorted(job[job.index("-force") + 1] for job in jobs)
+    assert forces == sorted([LOCAL_ROOT, REMOTE_ROOT])
+    remote_job = next(j for j in jobs if j[j.index("-force") + 1] == LOCAL_ROOT)
+    assert remote_job.count("-path") == 2
