@@ -69,25 +69,32 @@ def common_args(profile: dict) -> list[str]:
     return args
 
 
-def process_env_and_sshcmd(profile: dict) -> tuple[QProcessEnvironment, list[str], str | None]:
-    """Environment plus extra unison args for password auth.
+def process_env_and_sshcmd(profile: dict) -> tuple[QProcessEnvironment, list[str], str]:
+    """Environment plus a throwaway -sshcmd wrapper for every invocation.
 
-    Returns (env, extra_args, wrapper_path). When the profile has a password,
-    a throwaway wrapper script runs `sshpass -e ssh` with the password passed
-    through SSHPASS (never on the command line); the caller must unlink
+    Returns (env, extra_args, wrapper_path); the caller must unlink
     wrapper_path when the process is done.
+
+    The wrapper reopens stderr through /proc/self/fd/2 so ssh gets a private
+    file description on the same pipe: OpenSSH puts its std fds in
+    non-blocking mode for the whole session, and O_NONBLOCK lives on the
+    description, so sharing unison's merged stdout/stderr flips unison's own
+    stdout and kills it with Sys_blocked_io (unison issue #605, wontfix
+    upstream). When the profile has a password, the wrapper runs
+    `sshpass -e ssh` with the password passed through SSHPASS (never on the
+    command line).
     """
     env = QProcessEnvironment.systemEnvironment()
     password = profile.get("password", "")
-    if not password:
-        return env, [], None
+    ssh = "sshpass -e ssh" if password else "ssh"
     wrapper = tempfile.NamedTemporaryFile(
         "w", prefix="unison_ssh_", suffix=".sh", delete=False
     )
-    wrapper.write('#!/bin/sh\nexec sshpass -e ssh "$@"\n')
+    wrapper.write(f'#!/bin/sh\nexec {ssh} "$@" 2>/proc/self/fd/2\n')
     wrapper.close()
     os.chmod(wrapper.name, stat.S_IRWXU)
-    env.insert("SSHPASS", password)
+    if password:
+        env.insert("SSHPASS", password)
     return env, ["-sshcmd", wrapper.name], wrapper.name
 
 

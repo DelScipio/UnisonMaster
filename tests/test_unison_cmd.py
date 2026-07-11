@@ -97,10 +97,19 @@ def test_ignore_flag_per_pattern(settings):
     assert "Name *.tmp" in args and "Path build" in args
 
 
-def test_no_password_means_no_wrapper(settings):
+def test_no_password_still_gets_stderr_isolating_wrapper(settings):
     env, extra, wrapper = uc.process_env_and_sshcmd(PROFILE)
-    assert extra == [] and wrapper is None
-    assert not env.contains("SSHPASS")
+    try:
+        assert extra == ["-sshcmd", wrapper]
+        assert not env.contains("SSHPASS")
+        content = Path(wrapper).read_text()
+        assert 'ssh "$@" 2>/proc/self/fd/2' in content
+        assert "sshpass" not in content
+        mode = stat_mod.S_IMODE(os.stat(wrapper).st_mode)
+        assert mode & stat_mod.S_IXUSR  # wrapper must be executable
+    finally:
+        uc.cleanup_wrapper(wrapper)
+    assert not Path(wrapper).exists()
 
 
 def test_password_goes_through_sshpass_env_never_argv(settings):
@@ -111,12 +120,51 @@ def test_password_goes_through_sshpass_env_never_argv(settings):
         assert extra == ["-sshcmd", wrapper]
         assert "s3cret" not in " ".join(extra)
         content = Path(wrapper).read_text()
-        assert "sshpass -e ssh" in content
+        assert 'sshpass -e ssh "$@" 2>/proc/self/fd/2' in content
         mode = stat_mod.S_IMODE(os.stat(wrapper).st_mode)
         assert mode & stat_mod.S_IXUSR  # wrapper must be executable
     finally:
         uc.cleanup_wrapper(wrapper)
     assert not Path(wrapper).exists()
+
+
+def test_wrapper_gives_ssh_a_private_stderr_description(settings, tmp_path):
+    """OpenSSH sets O_NONBLOCK on its std fds during a session; O_NONBLOCK is
+    a property of the open file description, so with a shared stderr it flips
+    unison's own stdout and crashes it (Sys_blocked_io, unison issue #605).
+    The wrapper must hand ssh a separate description on the same pipe."""
+    import fcntl
+    import subprocess
+
+    fake_ssh = tmp_path / "ssh"
+    fake_ssh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import fcntl, os\n"
+        "fcntl.fcntl(2, fcntl.F_SETFL, fcntl.fcntl(2, fcntl.F_GETFL) | os.O_NONBLOCK)\n"
+        "os.write(2, b'fake ssh stderr\\n')\n"
+    )
+    fake_ssh.chmod(0o700)
+
+    _env, _extra, wrapper = uc.process_env_and_sshcmd(PROFILE)
+    r, w = os.pipe()  # stand-in for the QProcess MergedChannels pipe
+    try:
+        env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}")
+        subprocess.run([wrapper, "example", "true"], stdout=w, stderr=w,
+                       env=env, timeout=30, check=True)
+        assert not fcntl.fcntl(w, fcntl.F_GETFL) & os.O_NONBLOCK
+        # host-key-change detection parses ssh's stderr from the merged
+        # output, so the private description must feed the same pipe
+        os.close(w)
+        w = -1
+        pipe_out = open(r, "rb")
+        r = -1  # ownership passed to pipe_out
+        with pipe_out:
+            assert pipe_out.read() == b"fake ssh stderr\n"
+    finally:
+        for fd in (r, w):
+            if fd != -1:
+                os.close(fd)
+        uc.cleanup_wrapper(wrapper)
 
 
 def test_cleanup_wrapper_tolerates_none_and_missing(settings):
