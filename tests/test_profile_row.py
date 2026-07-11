@@ -219,3 +219,101 @@ def test_poll_fallback_switches_repeat_flag(row, monkeypatch, tmp_path):
     row._poll_fallback = True
     assert row._unison_args(watch=True)[-2:] == ["-repeat", "30"]
     assert "-repeat" not in row._unison_args(watch=False)
+
+
+# ---------- deletion guard ----------
+
+SKIPPED = "  skipped: {} (would delete a file with nodeletion or nodeletionpartial set)"
+ROUND_END = "Synchronization complete at 01:18:06  (0 items transferred, 2 skipped)"
+
+
+def _guard_settings(monkeypatch, tmp_path, on=True):
+    import unisonmaster.unison_cmd as uc
+    from unisonmaster.config import DEFAULT_SETTINGS
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    current = {**DEFAULT_SETTINGS, "deletion_guard": on}
+    monkeypatch.setattr(uc, "load_settings", lambda: current)
+    return current
+
+
+def test_unison_args_include_nodeletion_on_both_roots(row, monkeypatch, tmp_path):
+    _guard_settings(monkeypatch, tmp_path)
+    args = row._unison_args(watch=False)
+    idx = [i for i, a in enumerate(args) if a == "-nodeletion"]
+    assert [args[i + 1] for i in idx] == [
+        "/tmp/does-not-matter", "ssh://dev@example:22//ws/Test"]
+
+
+def test_unison_args_without_guard_when_disabled(row, monkeypatch, tmp_path):
+    _guard_settings(monkeypatch, tmp_path, on=False)
+    assert "-nodeletion" not in row._unison_args(watch=False)
+
+
+def _feed_round(row, rels):
+    for rel in rels:
+        row._handle_line(SKIPPED.format(rel))
+    row._handle_line(ROUND_END)
+
+
+def test_held_deletions_show_badge_and_prompt_once(row, monkeypatch):
+    prompts = []
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: prompts.append(1))
+    _feed_round(row, ["a.txt", "b/dir"])
+    assert row.pending_btn.isVisible() is False  # row itself is not shown…
+    assert "2 deletions pending" in row.pending_btn.text()
+    assert prompts == [1]
+    # identical next round: badge stays, no second prompt
+    _feed_round(row, ["a.txt", "b/dir"])
+    assert prompts == [1]
+    # a NEW held deletion appears: prompt again
+    _feed_round(row, ["a.txt", "b/dir", "c.txt"])
+    assert prompts == [1, 1]
+    assert "3 deletions pending" in row.pending_btn.text()
+
+
+def test_clean_round_clears_pending_state(row, monkeypatch):
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
+    _feed_round(row, ["a.txt"])
+    assert row._pending_deletions
+    row._handle_line("Nothing to do: replicas have not changed since last sync.")
+    assert not row._pending_deletions
+    assert not row._prompted_deletions
+    assert row.pending_btn.isHidden()
+
+
+def test_direction_uses_local_existence(qapp, monkeypatch, tmp_path):
+    main = StubMain()
+    r = ProfileRow(main, {**PROFILE, "local": str(tmp_path)})
+    monkeypatch.setattr(r, "_open_deletions_dialog", lambda: None)
+    (tmp_path / "kept.txt").write_text("x")
+    _feed_round(r, ["kept.txt", "gone.txt"])
+    assert r._pending_deletions == {("kept.txt", "remote"), ("gone.txt", "local")}
+    r._retry_timer.stop()
+    r.deleteLater()
+
+
+def test_exit_1_with_held_deletions_is_not_a_failure(row, monkeypatch):
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
+    row._last_watch = False
+    row.process = QProcess(row)
+    _feed_round(row, ["a.txt"])
+    row._on_finished(1, None)
+    assert row.status.toolTip() != "Last attempt failed"
+
+
+def test_exit_1_without_held_deletions_still_fails(row):
+    row._last_watch = False
+    row.process = QProcess(row)
+    row._on_finished(1, None)
+    assert row.status.toolTip() == "Last attempt failed"
+
+
+def test_deletions_handled_prunes_pending(row, monkeypatch):
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
+    _feed_round(row, ["a.txt", "b.txt"])
+    row.deletions_handled(["a.txt"])
+    assert row._pending_deletions == {("b.txt", "local")}
+    assert "1 deletion pending" in row.pending_btn.text()
+    row.deletions_handled(["b.txt"])
+    assert not row._pending_deletions
+    assert row.pending_btn.isHidden()

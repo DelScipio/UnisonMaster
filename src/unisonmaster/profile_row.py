@@ -14,8 +14,11 @@ from PySide6.QtWidgets import (
 )
 
 from .conflicts import ConflictsDialog
+from .deletion_guard import DeletionsDialog, deletion_direction, skipped_deletion_path
 from .dialogs import IgnoresDialog, ProfileDialog
-from .unison_cmd import cleanup_wrapper, common_args, process_env_and_sshcmd, roots
+from .unison_cmd import (
+    cleanup_wrapper, common_args, deletion_guard_args, process_env_and_sshcmd, roots,
+)
 
 # transfer progress lines rewritten in place by unison, e.g.
 #   5% 0/1 (139 MiB of 2.38 GiB) 2.4 MiB/s 00:13:30 ETA
@@ -59,6 +62,12 @@ class ProfileRow(QFrame):
         self._poll_fallback = False     # no remote fsmonitor: periodic polling
         self._restart_delay = 5         # auto-restart backoff (seconds)
         self._start_time = 0.0
+        # deletion guard: skipped paths seen this round / currently pending /
+        # already shown to the user (auto-open only on NEW entries)
+        self._held_deletions: list[str] = []
+        self._pending_deletions: set[tuple[str, str]] = set()
+        self._prompted_deletions: set[tuple[str, str]] = set()
+        self._deletions_dlg: DeletionsDialog | None = None
         self.setObjectName("card")
 
         # single supervisor timer: rescheduling replaces any pending retry,
@@ -89,6 +98,13 @@ class ProfileRow(QFrame):
         del_btn = QPushButton("Delete")
         del_btn.setObjectName("danger")
 
+        self.pending_btn = QPushButton()
+        self.pending_btn.setObjectName("danger")
+        self.pending_btn.setToolTip(
+            "Deletions held back by the deletion guard — click to review")
+        self.pending_btn.hide()
+        self.pending_btn.clicked.connect(self._open_deletions_dialog)
+
         self.ignores_btn.clicked.connect(self.edit_ignores)
         self.conflicts_btn.clicked.connect(self.manage_conflicts)
         self.sync_btn.clicked.connect(self.run_sync)
@@ -109,6 +125,7 @@ class ProfileRow(QFrame):
         buttons_row = QHBoxLayout()
         buttons_row.setSpacing(6)
         buttons_row.addStretch()
+        buttons_row.addWidget(self.pending_btn)
         for b in (self.ignores_btn, self.conflicts_btn, self.sync_btn,
                   self.watch_btn, edit_btn, del_btn):
             buttons_row.addWidget(b)
@@ -241,6 +258,7 @@ class ProfileRow(QFrame):
         # ssh://user@host:port//abs for absolute paths; single / for home-relative
         args = (roots(self.profile)
                 + ["-batch", "-auto", "-prefer", "newer"]
+                + deletion_guard_args(self.profile)
                 + common_args(self.profile))
         if watch:
             args += ["-repeat", "30" if self._poll_fallback else "watch"]
@@ -268,6 +286,7 @@ class ProfileRow(QFrame):
 
         self._output_tail = ""
         self._line_buf = ""
+        self._held_deletions = []
         self._last_watch = watch
         self._start_time = time.monotonic()
         self.process = proc
@@ -294,6 +313,9 @@ class ProfileRow(QFrame):
         s = line.strip()
         if not s:
             return
+        held = skipped_deletion_path(s)
+        if held is not None and held not in self._held_deletions:
+            self._held_deletions.append(held)
         if s.split() == ["local", "remote"]:  # reconcile column header
             return
         if _SPINNER_RE.match(s):
@@ -310,6 +332,7 @@ class ProfileRow(QFrame):
             return
         if "Nothing to do" in s:
             self._clear_progress()
+            self._round_ended()
             if self._last_watch and self.process:
                 self._set_status("watching")
                 return  # idle poll round, don't repeat this every 30 s
@@ -317,9 +340,60 @@ class ProfileRow(QFrame):
             return
         if "Synchronization complete" in s:
             self._clear_progress()
+            self._round_ended()
             if self._last_watch and self.process:
                 self._set_status("watching")  # poll round done, watch is live
         self.main.log(line, raw=True)
+
+    # ---------- deletion guard ----------
+
+    def _round_ended(self):
+        """Evaluate the deletions unison held back during the round that
+        just finished (watch rounds and manual syncs alike)."""
+        held, self._held_deletions = self._held_deletions, []
+        self._pending_deletions = {
+            (rel, deletion_direction(self.profile["local"], rel)) for rel in held
+        }
+        if not self._pending_deletions:
+            self._prompted_deletions.clear()
+        self._update_pending_badge()
+        if self._pending_deletions - self._prompted_deletions:
+            self._prompted_deletions |= self._pending_deletions
+            self._open_deletions_dialog()
+
+    def _update_pending_badge(self):
+        n = len(self._pending_deletions)
+        if n:
+            self.pending_btn.setText(f"⚠ {n} deletion{'s' if n != 1 else ''} pending")
+            self.pending_btn.show()
+        else:
+            self.pending_btn.hide()
+
+    def _open_deletions_dialog(self):
+        if not self._pending_deletions:
+            return
+        if self._deletions_dlg is not None:
+            self._deletions_dlg.raise_()
+            self._deletions_dlg.activateWindow()
+            return
+        dlg = DeletionsDialog(self, dict(self._pending_deletions))
+        dlg.finished.connect(self._deletions_dialog_closed)
+        self._deletions_dlg = dlg
+        dlg.show()  # non-modal: the watch keeps running underneath
+
+    def _deletions_dialog_closed(self, _result: int):
+        self._deletions_dlg = None
+
+    def deletions_handled(self, rels: list[str]):
+        """Called by DeletionsDialog after a successful apply/restore run."""
+        handled = set(rels)
+        self._pending_deletions = {
+            item for item in self._pending_deletions if item[0] not in handled
+        }
+        self._prompted_deletions = {
+            item for item in self._prompted_deletions if item[0] not in handled
+        }
+        self._update_pending_badge()
 
     def _report_progress(self, pct: int, detail: str):
         self.progress_bar.setValue(pct)
@@ -346,7 +420,10 @@ class ProfileRow(QFrame):
         self.main.log(f"[{self.display_name()}] unison exited (code {code}).")
         tail = self._output_tail
         was_watch = self._last_watch
-        self._cleanup(failed=code != 0)
+        # exit 1 just means "some items skipped": with deletions held back
+        # by the guard that is the expected, successful outcome
+        held_ok = code == 1 and self._pending_deletions
+        self._cleanup(failed=code != 0 and not held_ok)
 
         if code != 0 and ("Host key verification failed" in tail
                           or "IDENTIFICATION HAS CHANGED" in tail
