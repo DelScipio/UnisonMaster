@@ -7,7 +7,7 @@ import time
 from html import escape
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
     QPushButton, QVBoxLayout,
@@ -50,6 +50,31 @@ if TYPE_CHECKING:
     from .main_window import MainWindow
 
 
+class ElidedLabel(QLabel):
+    """QLabel that middle-elides its text to the available width."""
+
+    def __init__(self):
+        super().__init__()
+        self._full = ""
+        self.setMinimumWidth(50)
+
+    def setFullText(self, text: str):
+        self._full = text
+        self._elide()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self):
+        width = max(self.width() - 4, 50)
+        self.setText(self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideMiddle, width))
+
+
 class ProfileRow(QFrame):
     """List card: description + Ignores / Sync / Watch / Edit / Delete buttons."""
 
@@ -67,6 +92,7 @@ class ProfileRow(QFrame):
         self._restart_delay = 5         # auto-restart backoff (seconds)
         self._start_time = 0.0
         self._pct: int | None = None    # last transfer percentage this run
+        self._activity_file: str | None = None  # last per-file action line
         self._retry_secs = 0            # delay shown by the retry label
         # deletion guard: skipped paths seen this round / currently pending /
         # already shown to the user (auto-open only on NEW entries)
@@ -145,12 +171,17 @@ class ProfileRow(QFrame):
         self.progress_bar.setFixedHeight(6)
         self.progress_bar.hide()
 
+        self.activity_label = ElidedLabel()
+        self.activity_label.setObjectName("subtle")
+        self.activity_label.hide()
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(6)
         layout.addLayout(header)
         layout.addWidget(self.remote_label)
         layout.addWidget(self.progress_bar)
+        layout.addWidget(self.activity_label)
         layout.addLayout(buttons_row)
 
     def display_name(self) -> str:
@@ -340,6 +371,7 @@ class ProfileRow(QFrame):
         if s.split() == ["local", "remote"]:  # reconcile column header
             return
         if _SPINNER_RE.match(s):
+            self._set_activity(f"Checking {s[2:]}")
             return
         if "Connected [" in s:
             self._set_status("running")  # connection is up, scanning/syncing
@@ -364,6 +396,9 @@ class ProfileRow(QFrame):
             self._round_ended()
             if self._last_watch and self.process:
                 self._set_status("watching")  # poll round done, watch is live
+        if s.startswith("[END] "):
+            self._activity_file = s.removeprefix("[END] ")
+            self._set_activity(self._activity_file)
         self.main.log(line, raw=True)
 
     # ---------- deletion guard ----------
@@ -422,8 +457,16 @@ class ProfileRow(QFrame):
         }
         self._update_pending_badge()
 
+    def _set_activity(self, text: str):
+        if text:
+            self.activity_label.setFullText(text)
+            self.activity_label.show()
+        else:
+            self.activity_label.hide()
+
     def _report_progress(self, pct: int, detail: str):
         self._pct = pct
+        self._set_activity(transfer_activity(self._activity_file, detail))
         if self._state != "running":
             self._set_status("running")
         else:
@@ -436,6 +479,8 @@ class ProfileRow(QFrame):
 
     def _clear_progress(self):
         self._pct = None
+        self._activity_file = None
+        self._set_activity("")
         self.progress_bar.hide()
         self.progress_bar.setValue(0)
         self.main.report_progress(self, None, "")

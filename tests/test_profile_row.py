@@ -378,3 +378,26 @@ def test_round_ended_records_last_sync(row):
     assert row.profile["last_sync"] > 0
     row._set_status("idle")
     assert row.state_label.text().startswith("Idle · synced ")
+
+
+def test_activity_hidden_by_default(row):
+    assert row.activity_label.isHidden()
+
+
+def test_spinner_line_shows_checking_activity(row):
+    row._handle_line("\\ GammaSegmenter/RawSets/1909.jpg")
+    assert not row.activity_label.isHidden()
+    assert row.activity_label.full_text() == "Checking GammaSegmenter/RawSets/1909.jpg"
+
+
+def test_end_line_and_progress_combine_into_activity(row):
+    row._handle_line("[END] Copying img_1909.jpg")
+    row._handle_line("  45% 0/1 (1 MiB of 2 MiB) 2.4 MiB/s 00:13:30 ETA")
+    assert (row.activity_label.full_text()
+            == "Copying img_1909.jpg · 2.4 MiB/s · ETA 00:13:30")
+
+
+def test_clear_progress_hides_activity(row):
+    row._handle_line("[END] Copying img_1909.jpg")
+    row._clear_progress()
+    assert row.activity_label.isHidden()
