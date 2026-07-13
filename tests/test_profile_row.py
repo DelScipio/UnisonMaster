@@ -346,3 +346,35 @@ def test_wipe_abort_on_manual_sync_offers_recovery_without_watch_changes(row, mo
     row._on_finished(3, None)
     assert offers == [row]
     assert not row._retry_timer.isActive()
+
+
+def test_state_label_idle_by_default(row):
+    assert row.state_label.text() == "Idle"
+
+
+def test_state_label_shows_retry_delay(row):
+    _fail_watch_process(row)
+    assert row.state_label.text().startswith("Reconnecting in ")
+    assert row.state_label.text().endswith(" s")
+
+
+def test_state_label_watching_reflects_poll_fallback(row):
+    row._set_status("watching")
+    assert row.state_label.text() == "Watching (instant)"
+    row._poll_fallback = True
+    row._set_status("watching")
+    assert row.state_label.text() == "Watching (polling every 30 s)"
+
+
+def test_state_label_running_percent_updates(row):
+    row._set_status("connect")
+    row._report_progress(45, "0/1 (1 MiB of 2 MiB) 2.4 MiB/s 00:13:30 ETA")
+    assert row.state_label.text() == "Syncing 45%"
+
+
+def test_round_ended_records_last_sync(row):
+    assert "last_sync" not in row.profile
+    row._round_ended()
+    assert row.profile["last_sync"] > 0
+    row._set_status("idle")
+    assert row.state_label.text().startswith("Idle · synced ")

@@ -19,6 +19,7 @@ from .deletion_guard import (
     skipped_deletion_path,
 )
 from .dialogs import IgnoresDialog, ProfileDialog
+from .status_text import state_label, transfer_activity
 from .unison_cmd import (
     cleanup_wrapper, common_args, deletion_guard_args, process_env_and_sshcmd, roots,
 )
@@ -65,6 +66,8 @@ class ProfileRow(QFrame):
         self._poll_fallback = False     # no remote fsmonitor: periodic polling
         self._restart_delay = 5         # auto-restart backoff (seconds)
         self._start_time = 0.0
+        self._pct: int | None = None    # last transfer percentage this run
+        self._retry_secs = 0            # delay shown by the retry label
         # deletion guard: skipped paths seen this round / currently pending /
         # already shown to the user (auto-open only on NEW entries)
         self._held_deletions: list[str] = []
@@ -87,6 +90,8 @@ class ProfileRow(QFrame):
 
         self.status = QLabel("●")
         self.status.setToolTip("Idle")
+        self.state_label = QLabel()
+        self.state_label.setObjectName("subtle")
         self._set_status("idle")
 
         self.ignores_btn = QPushButton("Ignores")
@@ -124,6 +129,7 @@ class ProfileRow(QFrame):
         header.addWidget(self.status)
         header.addWidget(self.local_label)
         header.addStretch()
+        header.addWidget(self.state_label)
 
         buttons_row = QHBoxLayout()
         buttons_row.setSpacing(6)
@@ -164,8 +170,19 @@ class ProfileRow(QFrame):
                 "watching": "Watching for changes",
                 "retry": "Connection lost — retrying",
                 "error": "Last attempt failed"}
+        self._state = state
         self.status.setStyleSheet(f"color: {colors[state]}; font-size: 16px;")
         self.status.setToolTip(tips[state])
+        self._render_state_label()
+
+    def _render_state_label(self):
+        self.state_label.setText(state_label(
+            self._state,
+            pct=self._pct,
+            poll=self._poll_fallback,
+            retry_secs=self._retry_secs,
+            last_sync=self.profile.get("last_sync"),
+        ))
 
     # ---------- actions ----------
 
@@ -292,6 +309,7 @@ class ProfileRow(QFrame):
         self._held_deletions = []
         self._last_watch = watch
         self._start_time = time.monotonic()
+        self._pct = None
         self.process = proc
         self._set_status("connect")
         self.sync_btn.setEnabled(False)
@@ -353,6 +371,12 @@ class ProfileRow(QFrame):
     def _round_ended(self):
         """Evaluate the deletions unison held back during the round that
         just finished (watch rounds and manual syncs alike)."""
+        # displayed timestamp is always fresh; disk write at most once a minute
+        # (polling watch ends a round every 30 s)
+        prev = self.profile.get("last_sync") or 0
+        self.profile["last_sync"] = time.time()
+        if self.profile["last_sync"] - prev >= 60:
+            self.main.persist()
         held, self._held_deletions = self._held_deletions, []
         self._pending_deletions = {
             (rel, deletion_direction(self.profile["local"], rel)) for rel in held
@@ -399,6 +423,11 @@ class ProfileRow(QFrame):
         self._update_pending_badge()
 
     def _report_progress(self, pct: int, detail: str):
+        self._pct = pct
+        if self._state != "running":
+            self._set_status("running")
+        else:
+            self._render_state_label()
         self.progress_bar.setValue(pct)
         self.progress_bar.setToolTip(detail)
         if not self.progress_bar.isVisible():
@@ -406,6 +435,7 @@ class ProfileRow(QFrame):
         self.main.report_progress(self, pct, detail)
 
     def _clear_progress(self):
+        self._pct = None
         self.progress_bar.hide()
         self.progress_bar.setValue(0)
         self.main.report_progress(self, None, "")
@@ -463,6 +493,7 @@ class ProfileRow(QFrame):
         delay = 5 if ran > 120 else self._restart_delay
         self._restart_delay = 5 if ran > 120 else min(self._restart_delay * 2, 60)
         self.main.log(f"[{self.display_name()}] watch interrupted; retrying in {delay} s…")
+        self._retry_secs = delay
         self._set_status("retry")
         self._retry_timer.start(delay * 1000)
 
