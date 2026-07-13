@@ -54,6 +54,8 @@ class MainWindow(QMainWindow):
         self.rows_layout.setSpacing(8)
         self.rows_layout.setContentsMargins(4, 4, 4, 4)
         self.rows_layout.addStretch()
+        self.empty_panel = self._build_empty_panel()
+        self.rows_layout.insertWidget(0, self.empty_panel, 1)
         rows_container = QWidget()
         rows_container.setLayout(self.rows_layout)
         scroll = QScrollArea()
@@ -128,6 +130,39 @@ class MainWindow(QMainWindow):
             save_settings(dlg.settings())
             self.log("Settings saved; they apply the next time a sync or watch starts.")
 
+    def _build_empty_panel(self) -> QWidget:
+        title = QLabel("No folders yet")
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        blurb = QLabel(
+            "UnisonMaster keeps local folders in sync with a remote server "
+            "over SSH, powered by Unison."
+        )
+        blurb.setObjectName("subtle")
+        blurb.setWordWrap(True)
+        glossary = QLabel(
+            "<b>Sync</b> — one-shot two-way sync, right now<br>"
+            "<b>Watch</b> — keep the pair continuously in sync<br>"
+            "<b>Conflicts</b> — review files changed on both sides"
+        )
+        add_btn = QPushButton("Add folder")
+        add_btn.setObjectName("accent")
+        add_btn.clicked.connect(self.add_profile)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_row.addWidget(add_btn)
+        btn_row.addStretch()
+
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setSpacing(14)
+        layout.addStretch()
+        for w in (title, blurb, glossary):
+            w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(w)
+        layout.addLayout(btn_row)
+        layout.addStretch()
+        return panel
+
     def _add_row(self, profile: dict):
         row = ProfileRow(self, profile)
         self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
@@ -149,6 +184,7 @@ class MainWindow(QMainWindow):
 
     def update_toolbar(self, *_args):
         total = len(self.rows)
+        self.empty_panel.setVisible(total == 0)
         n = len(self.selected_rows())
         self.select_btn.setText(
             "Deselect all" if total and n == total else "Select all"
