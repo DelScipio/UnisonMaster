@@ -94,6 +94,7 @@ class ProfileRow(QFrame):
         self._pct: int | None = None    # last transfer percentage this run
         self._activity_file: str | None = None  # last per-file action line
         self._retry_secs = 0            # delay shown by the retry label
+        self._last_sync_saved = 0.0     # last_sync value most recently persisted to disk
         # deletion guard: skipped paths seen this round / currently pending /
         # already shown to the user (auto-open only on NEW entries)
         self._held_deletions: list[str] = []
@@ -238,10 +239,13 @@ class ProfileRow(QFrame):
         if dlg.exec():
             new = dlg.profile()
             new["ignores"] = self.profile.get("ignores", [])
+            if "last_sync" in self.profile:
+                new["last_sync"] = self.profile["last_sync"]
             self.profile.clear()
             self.profile.update(new)
             self.main.persist()
             self._refresh_label()
+            self._render_state_label()
 
     def delete_profile(self):
         p = self.profile
@@ -302,6 +306,10 @@ class ProfileRow(QFrame):
             self.process.terminate()
             if not self.process.waitForFinished(3000):
                 self.process.kill()
+        elif self._state == "retry":
+            # cancelled during the retry wait: nothing left to finish and
+            # flip the status back, or the card would show "retry" forever
+            self._set_status("idle")
 
     # ---------- unison ----------
 
@@ -406,12 +414,6 @@ class ProfileRow(QFrame):
     def _round_ended(self):
         """Evaluate the deletions unison held back during the round that
         just finished (watch rounds and manual syncs alike)."""
-        # displayed timestamp is always fresh; disk write at most once a minute
-        # (polling watch ends a round every 30 s)
-        prev = self.profile.get("last_sync") or 0
-        self.profile["last_sync"] = time.time()
-        if self.profile["last_sync"] - prev >= 60:
-            self.main.persist()
         held, self._held_deletions = self._held_deletions, []
         self._pending_deletions = {
             (rel, deletion_direction(self.profile["local"], rel)) for rel in held
@@ -422,6 +424,13 @@ class ProfileRow(QFrame):
         if self._pending_deletions - self._prompted_deletions:
             self._prompted_deletions |= self._pending_deletions
             self._open_deletions_dialog()
+        # displayed timestamp is always fresh; disk write at most once a minute
+        # (polling watch ends a round every 30 s), tracked against the last
+        # value actually persisted so a steady 30 s cadence still saves hourly
+        self.profile["last_sync"] = time.time()
+        if self.profile["last_sync"] - self._last_sync_saved >= 60:
+            self.main.persist()
+            self._last_sync_saved = self.profile["last_sync"]
 
     def _update_pending_badge(self):
         n = len(self._pending_deletions)
@@ -605,3 +614,8 @@ class ProfileRow(QFrame):
             self.process = None
         self.sync_btn.setEnabled(True)
         self._set_status("error" if failed else "idle")
+        # flush a last_sync recorded since the last throttled persist, so the
+        # final round of a sync/watch session is never lost
+        if self.profile.get("last_sync", 0) > self._last_sync_saved:
+            self.main.persist()
+            self._last_sync_saved = self.profile["last_sync"]

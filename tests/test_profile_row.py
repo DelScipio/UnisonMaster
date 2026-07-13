@@ -401,3 +401,130 @@ def test_clear_progress_hides_activity(row):
     row._handle_line("[END] Copying img_1909.jpg")
     row._clear_progress()
     assert row.activity_label.isHidden()
+
+
+# ---------- last_sync persist throttle ----------
+
+
+class CountingStubMain(StubMain):
+    def __init__(self):
+        super().__init__()
+        self.persist_count = 0
+
+    def persist(self):
+        self.persist_count += 1
+
+
+@pytest.fixture
+def counting_row(qapp):
+    main = CountingStubMain()
+    r = ProfileRow(main, dict(PROFILE))
+    yield r
+    r._retry_timer.stop()
+    r.deleteLater()
+
+
+def test_round_ended_persists_first_round_then_throttles(counting_row, monkeypatch):
+    t = [1_000.0]
+    monkeypatch.setattr(time, "time", lambda: t[0])
+
+    counting_row._round_ended()
+    assert counting_row.main.persist_count == 1
+    assert counting_row._last_sync_saved == 1_000.0
+
+    # 30 s later (typical polling-watch round): still within the 60 s window
+    t[0] = 1_030.0
+    counting_row._round_ended()
+    assert counting_row.main.persist_count == 1
+    assert counting_row.profile["last_sync"] == 1_030.0  # displayed value still fresh
+
+    # another 30 s later: now 60 s past the last *persisted* value
+    t[0] = 1_060.0
+    counting_row._round_ended()
+    assert counting_row.main.persist_count == 2
+    assert counting_row._last_sync_saved == 1_060.0
+
+
+def test_cleanup_flushes_unpersisted_last_sync(counting_row):
+    counting_row.profile["last_sync"] = time.time()
+    counting_row._last_sync_saved = 0.0
+    counting_row._cleanup(failed=False)
+    assert counting_row.main.persist_count == 1
+    assert counting_row._last_sync_saved == counting_row.profile["last_sync"]
+
+
+def test_cleanup_does_not_persist_when_already_flushed(counting_row):
+    now = time.time()
+    counting_row.profile["last_sync"] = now
+    counting_row._last_sync_saved = now
+    counting_row._cleanup(failed=False)
+    assert counting_row.main.persist_count == 0
+
+
+# ---------- edit_profile carry-over ----------
+
+
+def test_edit_profile_carries_over_last_sync_and_refreshes_label(row):
+    row.profile["last_sync"] = 12345.0
+
+    class StubDialog:
+        def exec(self):
+            return True
+
+        def profile(self):
+            return {
+                "name": "Renamed", "local": "/tmp/does-not-matter", "host": "example",
+                "port": 22, "user": "dev", "password": "", "remote": "/ws/Test",
+                "servercmd": "", "ignores": [],
+            }
+
+    import unisonmaster.profile_row as pr
+    monkeypatch_dialog = StubDialog()
+    orig_profile_dialog = pr.ProfileDialog
+    pr.ProfileDialog = lambda parent, profile: monkeypatch_dialog
+    try:
+        row.edit_profile()
+    finally:
+        pr.ProfileDialog = orig_profile_dialog
+
+    assert row.profile["last_sync"] == 12345.0
+    assert row.profile["name"] == "Renamed"
+    assert row.state_label.text().startswith("Idle · synced ")
+
+
+def test_edit_profile_without_prior_last_sync_stays_absent(row):
+    assert "last_sync" not in row.profile
+
+    class StubDialog:
+        def exec(self):
+            return True
+
+        def profile(self):
+            return {
+                "name": "Renamed", "local": "/tmp/does-not-matter", "host": "example",
+                "port": 22, "user": "dev", "password": "", "remote": "/ws/Test",
+                "servercmd": "", "ignores": [],
+            }
+
+    import unisonmaster.profile_row as pr
+    orig_profile_dialog = pr.ProfileDialog
+    pr.ProfileDialog = lambda parent, profile: StubDialog()
+    try:
+        row.edit_profile()
+    finally:
+        pr.ProfileDialog = orig_profile_dialog
+
+    assert "last_sync" not in row.profile
+    assert row.state_label.text() == "Idle"
+
+
+# ---------- stale retry status after cancel ----------
+
+
+def test_stop_watch_during_retry_resets_status_to_idle(row):
+    _fail_watch_process(row)
+    assert row._retry_timer.isActive()
+    row.stop_watch()
+    assert not row._retry_timer.isActive()
+    assert row.state_label.text().startswith("Idle")
+    assert row.status.toolTip() == "Idle"
