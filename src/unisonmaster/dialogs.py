@@ -139,6 +139,12 @@ class SettingsDialog(QDialog):
         self.threshold_spin.setRange(1, 100_000)
         self.threshold_spin.setSuffix(" MB")
         self.resume_box.toggled.connect(self.threshold_spin.setEnabled)
+        self.deletion_guard_box = QCheckBox("Confirm deletions before propagating them")
+        self.deletion_guard_box.setToolTip(
+            "Holds back every deletion, in both directions, and asks in a "
+            "dialog before applying it. Protects against a wiped or pruned "
+            "replica being mirrored to the other side."
+        )
 
         self.compression_box.setChecked(settings.get("ssh_compression", False))
         self.ciphers_box.setChecked(settings.get("fast_ciphers", True))
@@ -146,6 +152,7 @@ class SettingsDialog(QDialog):
         self.resume_box.setChecked(settings.get("large_file_resume", False))
         self.threshold_spin.setValue(settings.get("large_file_threshold_mb", 100))
         self.threshold_spin.setEnabled(self.resume_box.isChecked())
+        self.deletion_guard_box.setChecked(settings.get("deletion_guard", True))
 
         form = QFormLayout()
         form.addRow(self.compression_box)
@@ -153,6 +160,7 @@ class SettingsDialog(QDialog):
         form.addRow("Parallel transfers:", self.threads_spin)
         form.addRow(self.resume_box)
         form.addRow("Large-file threshold:", self.threshold_spin)
+        form.addRow(self.deletion_guard_box)
 
         info = QLabel("Applies to all pairs the next time a sync or watch starts.")
         info.setObjectName("subtle")
@@ -176,6 +184,7 @@ class SettingsDialog(QDialog):
             "max_threads": self.threads_spin.value(),
             "large_file_resume": self.resume_box.isChecked(),
             "large_file_threshold_mb": self.threshold_spin.value(),
+            "deletion_guard": self.deletion_guard_box.isChecked(),
         }
 
 
