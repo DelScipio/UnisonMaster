@@ -538,6 +538,8 @@ class ProfileRow(QFrame):
         # a failed connect, fatal abort (exit 3) or killed process finished
         # no round — evaluating it would blank the pending badge, re-arm
         # the auto-prompt and bump last_sync on a run that synced nothing.
+        # (!= CrashExit rather than == NormalExit: tests drive _on_finished
+        # with a None status, which must stay on the completed-round path)
         if code in (0, 1) and _status != QProcess.ExitStatus.CrashExit:
             round_held = self._round_ended()
         else:
