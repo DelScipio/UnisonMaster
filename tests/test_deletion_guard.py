@@ -1,6 +1,7 @@
 """Deletion guard: skipped-line parsing, direction, and rerun args."""
 
 import pytest
+from PySide6.QtWidgets import QFrame
 
 import unisonmaster.deletion_guard as dg
 import unisonmaster.unison_cmd as uc
@@ -76,13 +77,47 @@ def test_restore_args_forces_the_surviving_side(settings):
     # deleted locally -> the remote copy survives -> force remote
     args = dg.restore_args(PROFILE, "local", ["f1.txt"])
     assert args[args.index("-force") + 1] == REMOTE_ROOT
-    assert "-nodeletion" not in args
+
+
+def test_restore_args_rejects_bogus_direction(settings):
+    with pytest.raises(ValueError):
+        dg.restore_args(PROFILE, "sideways", ["f1.txt"])
 
 
 def test_wipe_recovery_args_force_survivor(settings):
-    args = dg.wipe_recovery_args(PROFILE, LOCAL_ROOT)
+    args = dg.wipe_recovery_args(PROFILE, LOCAL_ROOT, REMOTE_ROOT)
     assert args[args.index("-force") + 1] == LOCAL_ROOT
-    assert "-path" not in args and "-nodeletion" not in args
+    assert "-path" not in args
+
+
+def test_wipe_recovery_args_disables_confirmbigdel_and_guards_wiped_root(settings):
+    # correct case: local survived, remote was wiped -> restore INTO remote
+    args = dg.wipe_recovery_args(PROFILE, LOCAL_ROOT, REMOTE_ROOT)
+    assert "-confirmbigdel=false" in args
+    assert args[args.index("-nodeletion") + 1] == REMOTE_ROOT
+    # the flip side: remote survived, local was wiped -> restore INTO local
+    args = dg.wipe_recovery_args(PROFILE, REMOTE_ROOT, LOCAL_ROOT)
+    assert "-confirmbigdel=false" in args
+    assert args[args.index("-nodeletion") + 1] == LOCAL_ROOT
+
+
+def test_wipe_recovery_plan_local_wiped_forces_remote_survivor(settings):
+    wiped, survivor, args = dg.wipe_recovery_plan(PROFILE, local_empty=True)
+    assert wiped == "local"
+    assert survivor == REMOTE_ROOT
+    assert args[args.index("-force") + 1] == REMOTE_ROOT
+    assert "-confirmbigdel=false" in args
+    # restoring INTO the wiped (local) root: that's the guarded one
+    assert args[args.index("-nodeletion") + 1] == LOCAL_ROOT
+
+
+def test_wipe_recovery_plan_remote_wiped_forces_local_survivor(settings):
+    wiped, survivor, args = dg.wipe_recovery_plan(PROFILE, local_empty=False)
+    assert wiped == "remote"
+    assert survivor == LOCAL_ROOT
+    assert args[args.index("-force") + 1] == LOCAL_ROOT
+    assert "-confirmbigdel=false" in args
+    assert args[args.index("-nodeletion") + 1] == REMOTE_ROOT
 
 
 def test_wipe_delete_all_args_disables_confirmbigdel_once(settings):
@@ -107,3 +142,122 @@ def test_resolution_jobs_restore_groups_by_direction(settings):
     assert forces == sorted([LOCAL_ROOT, REMOTE_ROOT])
     remote_job = next(j for j in jobs if j[j.index("-force") + 1] == LOCAL_ROOT)
     assert remote_job.count("-path") == 2
+
+
+def test_paths_of_recovers_rels_from_path_flags():
+    args = ["root1", "root2", "-batch", "-path", "a.txt", "-path", "b/c.txt"]
+    assert dg._paths_of(args) == ["a.txt", "b/c.txt"]
+
+
+# ---------- DeletionsDialog job-queue / partial-failure recovery (I4) ----------
+
+
+class StubMain:
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def log(self, text, raw=False):
+        self.lines.append(text)
+
+
+class _StubCheckable:
+    def isChecked(self):
+        return False
+
+
+class StubRow(QFrame):
+    """Minimal stand-in for ProfileRow: just what DeletionsDialog touches.
+    Must be a real QWidget since DeletionsDialog passes it as the QDialog
+    parent."""
+
+    def __init__(self):
+        super().__init__()
+        self.profile = dict(PROFILE)
+        self.main = StubMain()
+        self.process = None
+        self.watch_btn = _StubCheckable()
+        self.start_watch_calls = 0
+        self.handled: list[list[str]] = []
+
+    def display_name(self):
+        return "Docs"
+
+    def stop_watch(self):
+        pass
+
+    def start_watch(self):
+        self.start_watch_calls += 1
+
+    def deletions_handled(self, rels):
+        self.handled.append(list(rels))
+
+
+@pytest.fixture
+def dialog(qapp, settings):
+    row = StubRow()
+    deletions = {"f1.txt": "remote", "f2.txt": "remote", "g.txt": "local"}
+    dlg = dg.DeletionsDialog(row, deletions)
+    yield dlg, row
+    dlg.deleteLater()
+
+
+def _run_jobs(monkeypatch, dlg, codes):
+    """Drive _next_job/_job_done with scripted exit codes, one per job,
+    without spawning a real QProcess."""
+    results = iter(codes)
+
+    def fake_run_unison_job(parent, profile, main, args, on_done):
+        on_done(next(results))
+        return None
+
+    monkeypatch.setattr(dg, "run_unison_job", fake_run_unison_job)
+
+
+def test_restore_all_succeeds_clears_all_cards_and_calls_deletions_handled(monkeypatch, dialog):
+    dlg, row = dialog
+    _run_jobs(monkeypatch, dlg, [0, 0])  # both direction-jobs succeed
+    dlg._run("restore", list(dlg.deletions))
+    assert dlg.deletions == {}
+    assert dlg._widgets == {}
+    assert sorted(sum(row.handled, [])) == ["f1.txt", "f2.txt", "g.txt"]
+
+
+def test_partial_failure_keeps_completed_jobs_resolved_and_failed_ones_visible(monkeypatch, dialog):
+    """I4: 'Restore all' spans two jobs (remote-survivor for f1/f2,
+    local-survivor for g.txt). If the second job fails, the first job's
+    rels must still be recognised as resolved: cards removed, dict
+    pruned, and row.deletions_handled called for f1/f2 -- while g.txt
+    (the failed job) stays visible."""
+    dlg, row = dialog
+    _run_jobs(monkeypatch, dlg, [0, 1])  # first job ok, second job fails
+    dlg._run("restore", list(dlg.deletions))
+    assert "f1.txt" not in dlg.deletions and "f2.txt" not in dlg.deletions
+    assert "g.txt" in dlg.deletions
+    assert "f1.txt" not in dlg._widgets and "f2.txt" not in dlg._widgets
+    assert "g.txt" in dlg._widgets
+    assert row.handled == [["f1.txt", "f2.txt"]]
+    assert any("failed" in line for line in row.main.lines)
+
+
+def test_first_job_failure_calls_deletions_handled_with_nothing(monkeypatch, dialog):
+    dlg, row = dialog
+    _run_jobs(monkeypatch, dlg, [1, 0])  # first job fails outright
+    dlg._run("restore", list(dlg.deletions))
+    assert set(dlg.deletions) == {"f1.txt", "f2.txt", "g.txt"}
+    assert row.handled == []
+
+
+def test_apply_all_success_removes_every_card_in_one_job(monkeypatch, dialog):
+    dlg, row = dialog
+    _run_jobs(monkeypatch, dlg, [0])  # apply is always a single job
+    dlg._run("apply", list(dlg.deletions))
+    assert dlg.deletions == {}
+    assert row.handled == [["f1.txt", "f2.txt", "g.txt"]]
+
+
+def test_finish_run_restarts_watch_that_was_paused_for_the_rerun(monkeypatch, dialog):
+    dlg, row = dialog
+    row.watch_btn = type("W", (), {"isChecked": lambda self: True})()
+    _run_jobs(monkeypatch, dlg, [0, 0])
+    dlg._run("restore", list(dlg.deletions))
+    assert row.start_watch_calls == 1

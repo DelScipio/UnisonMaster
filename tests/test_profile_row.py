@@ -225,6 +225,8 @@ def test_poll_fallback_switches_repeat_flag(row, monkeypatch, tmp_path):
 
 SKIPPED = "  skipped: {} (would delete a file with nodeletion or nodeletionpartial set)"
 ROUND_END = "Synchronization complete at 01:18:06  (0 items transferred, 2 skipped)"
+SLEEPING = "Sleeping for 30 seconds..."
+WAITING = "Waiting for changes from server"
 
 
 def _guard_settings(monkeypatch, tmp_path, on=True):
@@ -250,9 +252,14 @@ def test_unison_args_without_guard_when_disabled(row, monkeypatch, tmp_path):
 
 
 def _feed_round(row, rels):
+    """Real unison transcript order: the summary line comes first, the
+    'skipped:' lines are printed AFTER it, and the round is only evaluated
+    at the boundary that follows (here: a manual-sync process exit)."""
+    row._handle_line(ROUND_END)
     for rel in rels:
         row._handle_line(SKIPPED.format(rel))
-    row._handle_line(ROUND_END)
+    row.process = QProcess(row)
+    row._on_finished(1 if rels else 0, None)
 
 
 def test_held_deletions_show_badge_and_prompt_once(row, monkeypatch):
@@ -275,7 +282,8 @@ def test_clean_round_clears_pending_state(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
     _feed_round(row, ["a.txt"])
     assert row._pending_deletions
-    row._handle_line("Nothing to do: replicas have not changed since last sync.")
+    # a later FULL round (manual sync) with nothing held clears pending state
+    _feed_round(row, [])
     assert not row._pending_deletions
     assert not row._prompted_deletions
     assert row.pending_btn.isHidden()
@@ -295,9 +303,7 @@ def test_direction_uses_local_existence(qapp, monkeypatch, tmp_path):
 def test_exit_1_with_held_deletions_is_not_a_failure(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
     row._last_watch = False
-    row.process = QProcess(row)
     _feed_round(row, ["a.txt"])
-    row._on_finished(1, None)
     assert row.status.toolTip() != "Last attempt failed"
 
 
@@ -317,6 +323,86 @@ def test_deletions_handled_prunes_pending(row, monkeypatch):
     row.deletions_handled(["b.txt"])
     assert not row._pending_deletions
     assert row.pending_btn.isHidden()
+
+
+def _feed_watch_round(row, rels, boundary):
+    """Real transcript order for a watch round: summary, then the skipped
+    lines, then the boundary line that ends the round (poll: 'Sleeping for
+    30 seconds...'; fsmonitor: 'Waiting for changes from server')."""
+    row._last_watch = True
+    row.process = QProcess(row)
+    row._handle_line(ROUND_END)
+    for rel in rels:
+        row._handle_line(SKIPPED.format(rel))
+    row._handle_line(boundary)
+
+
+def test_polling_watch_round_evaluates_on_sleeping_for_line(row, monkeypatch):
+    prompts = []
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: prompts.append(1))
+    row._poll_fallback = True
+    _feed_watch_round(row, ["a.txt"], SLEEPING)
+    assert row._pending_deletions == {("a.txt", "local")}
+    assert prompts == [1]
+    row.process = None
+
+
+def test_polling_watch_clean_round_clears_pending_state(row, monkeypatch):
+    """Polling rounds are full scans (unlike fsmonitor's partial rounds):
+    a clean round after one with held deletions replaces the pending set."""
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
+    row._poll_fallback = True
+    _feed_watch_round(row, ["a.txt"], SLEEPING)
+    assert row._pending_deletions
+    _feed_watch_round(row, [], SLEEPING)
+    assert not row._pending_deletions
+    assert not row._prompted_deletions
+    row.process = None
+
+
+def test_fsmonitor_watch_round_evaluates_on_waiting_for_changes_line(row, monkeypatch):
+    prompts = []
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: prompts.append(1))
+    row._poll_fallback = False
+    _feed_watch_round(row, ["a.txt"], WAITING)
+    assert row._pending_deletions == {("a.txt", "local")}
+    assert prompts == [1]
+    row.process = None
+
+
+def test_fsmonitor_partial_round_unions_instead_of_replacing(row, monkeypatch):
+    """I1: an event-triggered fsmonitor round for an unrelated file does not
+    re-list previously held deletions. A spurious/unrelated round must UNION
+    into the pending set (and keep the badge/prompted state), not replace it
+    with an empty result."""
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
+    row._poll_fallback = False
+    _feed_watch_round(row, ["a.txt"], WAITING)
+    assert row._pending_deletions == {("a.txt", "local")}
+    assert row._prompted_deletions == {("a.txt", "local")}
+
+    # spurious round: unrelated file event, unison re-lists nothing held
+    _feed_watch_round(row, [], WAITING)
+    assert row._pending_deletions == {("a.txt", "local")}   # not cleared
+    assert row._prompted_deletions == {("a.txt", "local")}  # not cleared
+    assert not row.pending_btn.isHidden()
+
+    # a second, different held deletion shows up in a later partial round
+    _feed_watch_round(row, ["b.txt"], WAITING)
+    assert row._pending_deletions == {("a.txt", "local"), ("b.txt", "local")}
+    row.process = None
+
+
+def test_fsmonitor_partial_round_pruned_only_via_deletions_handled(row, monkeypatch):
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
+    row._poll_fallback = False
+    _feed_watch_round(row, ["a.txt", "b.txt"], WAITING)
+    row.deletions_handled(["a.txt"])
+    assert row._pending_deletions == {("b.txt", "local")}
+    # an empty partial round afterwards must not wipe the remaining item
+    _feed_watch_round(row, [], WAITING)
+    assert row._pending_deletions == {("b.txt", "local")}
+    row.process = None
 
 
 def test_wipe_abort_stops_watch_and_offers_recovery(row, monkeypatch):

@@ -61,6 +61,8 @@ def apply_deletion_args(profile: dict, rels: list[str]) -> list[str]:
 
 def restore_args(profile: dict, direction: str, rels: list[str]) -> list[str]:
     """Copy held items back from the side that still has them."""
+    if direction not in ("remote", "local"):
+        raise ValueError(f"restore_args: direction must be 'remote' or 'local', got {direction!r}")
     the_roots = roots(profile)
     force = the_roots[0] if direction == "remote" else the_roots[1]
     args = _base_args(profile) + ["-force", force]
@@ -69,9 +71,24 @@ def restore_args(profile: dict, direction: str, rels: list[str]) -> list[str]:
     return args
 
 
-def wipe_recovery_args(profile: dict, survivor_root: str) -> list[str]:
-    """Re-populate the emptied replica from the surviving one."""
-    return _base_args(profile) + ["-force", survivor_root]
+def wipe_recovery_args(profile: dict, survivor_root: str, wiped_root: str) -> list[str]:
+    """Re-populate the emptied replica from the surviving one.
+
+    A plain '-force <survivor>' still aborts with the same confirmbigdel
+    "completely emptied ... Aborting" error (verified: exit 3). Two flags
+    are required together:
+      - -confirmbigdel=false lets the (correctly detected) whole-replica
+        restore proceed instead of aborting again;
+      - -nodeletion <wiped_root> guards the root being restored INTO: if
+        the wiped/survivor sides were misdetected (e.g. a "wiped" local
+        root that actually still has ignored dotfiles/.git so it wasn't
+        really empty), the would-be deletions on the real, intact side are
+        held back (exit 1) instead of being destroyed by -confirmbigdel=false.
+    Correct-detection case: restore is pure creations into an empty root,
+    exits 0, nothing is ever a "deletion" so -nodeletion is a no-op there.
+    """
+    return (_base_args(profile) + ["-force", survivor_root]
+            + ["-confirmbigdel=false", "-nodeletion", wiped_root])
 
 
 def wipe_delete_all_args(profile: dict) -> list[str]:
@@ -90,6 +107,13 @@ def resolution_jobs(
     for rel in rels:
         by_dir.setdefault(deletions[rel], []).append(rel)
     return [restore_args(profile, d, rs) for d, rs in by_dir.items()]
+
+
+def _paths_of(args: list[str]) -> list[str]:
+    """The rels a resolution_jobs() invocation covers, recovered from its
+    own -path arguments (every job built by resolution_jobs uses -path per
+    rel, never a bare whole-tree run)."""
+    return [args[i + 1] for i, a in enumerate(args) if a == "-path"]
 
 
 def run_unison_job(parent, profile: dict, main, args: list[str], on_done):
@@ -123,8 +147,10 @@ class DeletionsDialog(QDialog):
         self.main = row.main
         self.deletions = dict(deletions)      # rel -> "remote" | "local"
         self._widgets: dict[str, QFrame] = {}
-        self._jobs: list[list[str]] = []
-        self._job_rels: list[str] = []
+        # one (args, rels) pair per unison invocation, so a failure partway
+        # through a multi-job run (e.g. "Restore all" spanning both
+        # directions) still lets already-completed jobs' rels be recognised
+        self._jobs: list[tuple[list[str], list[str]]] = []
         self._proc: QProcess | None = None
         self._was_watching = False
         self._buttons: list[QPushButton] = []
@@ -234,36 +260,55 @@ class DeletionsDialog(QDialog):
         self._was_watching = self.row.watch_btn.isChecked()
         if self._was_watching or self.row.process:
             self.row.stop_watch()
-        self._jobs = resolution_jobs(self.profile, self.deletions, action, rels)
-        self._job_rels = list(rels)
+        jobs = resolution_jobs(self.profile, self.deletions, action, rels)
+        # pair each job's args back up with the rels it resolves: 'apply' is
+        # one job for every rel, 'restore' is one job per surviving side —
+        # recover that grouping from the args' own -path list so a failure
+        # partway through a multi-job restore still knows which jobs (and
+        # therefore which rels) already completed successfully.
+        self._jobs = [(args, _paths_of(args)) for args in jobs]
         self._set_buttons_enabled(False)
         verb = "applying" if action == "apply" else "restoring"
         self.info.setText(f"{verb.capitalize()} {len(rels)} item(s)…")
         self.main.log(f"[{self.row.display_name()}] {verb} {len(rels)} held deletion(s).")
-        self._next_job(0)
+        self._next_job(0, [])
 
-    def _next_job(self, code: int):
+    def _next_job(self, code: int, done_rels: list[str]):
         if code != 0:
             self.main.log(
                 f"[{self.row.display_name()}] deletion resolution failed (code {code}).")
+            # jobs before the failed one already ran to completion (their
+            # rels are already folded into done_rels): keep them resolved
+            # (same recovery ConflictsDialog._apply_finished gets via its
+            # rescan) instead of leaving stale cards visible. The failed
+            # job's own rels were never added, so they stay visible.
+            self._complete_rels(done_rels)
             self._finish_run()
             return
         if not self._jobs:
-            for rel in self._job_rels:
-                self.deletions.pop(rel, None)
-                frame = self._widgets.pop(rel, None)
-                if frame:
-                    self.list_layout.removeWidget(frame)
-                    frame.deleteLater()
-            self.row.deletions_handled(self._job_rels)
+            self._complete_rels(done_rels)
             self._finish_run()
             return
-        args = self._jobs.pop(0)
-        self._proc = run_unison_job(self, self.profile, self.main, args, self._job_done)
+        args, rels = self._jobs.pop(0)
+        self._proc = run_unison_job(
+            self, self.profile, self.main, args,
+            lambda job_code, rels=rels: self._job_done(
+                job_code, done_rels + rels if job_code == 0 else done_rels))
 
-    def _job_done(self, code: int):
+    def _complete_rels(self, rels: list[str]):
+        if not rels:
+            return
+        for rel in rels:
+            self.deletions.pop(rel, None)
+            frame = self._widgets.pop(rel, None)
+            if frame:
+                self.list_layout.removeWidget(frame)
+                frame.deleteLater()
+        self.row.deletions_handled(rels)
+
+    def _job_done(self, code: int, done_rels: list[str]):
         self._proc = None
-        self._next_job(code)
+        self._next_job(code, done_rels)
 
     def _finish_run(self):
         self._refresh_info()
@@ -278,9 +323,36 @@ class DeletionsDialog(QDialog):
 
     def done(self, result: int):
         if self._proc and self._proc.state() != QProcess.ProcessState.NotRunning:
+            # kill + waitForFinished pumps the finished signal synchronously,
+            # so _job_done -> _next_job -> _finish_run normally restarts a
+            # watch paused by _run; the fallback below covers the timeout
+            # path, where that cascade never ran (start_watch no-ops if the
+            # cascade already restarted it)
             self._proc.kill()
             self._proc.waitForFinished(1000)
+        if self._was_watching:
+            self._was_watching = False
+            self.row.start_watch()
         super().done(result)
+
+
+def wipe_recovery_plan(profile: dict, local_empty: bool) -> tuple[str, str, list[str]]:
+    """Pure side-detection + arg-building for the "Restore everything"
+    action, split out of offer_wipe_recovery so it is testable without a
+    QMessageBox. Returns (wiped, survivor_root, restore_args).
+
+    local_empty is the caller's (fallible) detection of whether the local
+    root looks wiped; wipe_recovery_args always adds -nodeletion on the
+    root being restored INTO, so a misdetection (a "wiped" root that's
+    really just ignored-file debris) holds the wrong-direction deletions
+    instead of letting -confirmbigdel=false destroy the intact side.
+    """
+    the_roots = roots(profile)
+    wiped, survivor, wiped_root = (
+        ("local", the_roots[1], the_roots[0]) if local_empty
+        else ("remote", the_roots[0], the_roots[1])
+    )
+    return wiped, survivor, wipe_recovery_args(profile, survivor, wiped_root)
 
 
 def offer_wipe_recovery(row):
@@ -292,8 +364,7 @@ def offer_wipe_recovery(row):
         local_empty = not any(os.scandir(p["local"]))
     except OSError:
         local_empty = True
-    the_roots = roots(p)
-    wiped, survivor = ("local", the_roots[1]) if local_empty else ("remote", the_roots[0])
+    wiped, survivor, restore_args = wipe_recovery_plan(p, local_empty)
 
     box = QMessageBox(row)
     box.setIcon(QMessageBox.Icon.Warning)
@@ -315,7 +386,7 @@ def offer_wipe_recovery(row):
     box.exec()
     clicked = box.clickedButton()
     if clicked is restore_btn:
-        args = wipe_recovery_args(p, survivor)
+        args = restore_args
         row.main.log(f"[{row.display_name()}] restoring the {wiped} replica from {survivor}.")
     elif clicked is delete_btn:
         args = wipe_delete_all_args(p)

@@ -386,6 +386,14 @@ class ProfileRow(QFrame):
             self.main.log(line, raw=True)
             return
         if any(k in s for k in _NOISE_SNIPPETS):
+            # unison prints the 'skipped:' deletion-guard lines AFTER the
+            # summary line, so the round can only be evaluated at a boundary
+            # that comes after them: in watch mode that is the next
+            # "Sleeping for" (polling fallback) or "Waiting for changes from
+            # server" (fsmonitor) line, both already intercepted here. Manual
+            # syncs have no such line and are flushed in _on_finished instead.
+            if "Sleeping for" in s or "Waiting for changes from server" in s:
+                self._round_ended()
             if "Waiting for changes from server" in s:
                 self._clear_progress()  # watch burst finished
                 if self._last_watch and self.process:
@@ -393,7 +401,6 @@ class ProfileRow(QFrame):
             return
         if "Nothing to do" in s:
             self._clear_progress()
-            self._round_ended()
             if self._last_watch and self.process:
                 self._set_status("watching")
                 return  # idle poll round, don't repeat this every 30 s
@@ -401,7 +408,6 @@ class ProfileRow(QFrame):
             return
         if "Synchronization complete" in s:
             self._clear_progress()
-            self._round_ended()
             if self._last_watch and self.process:
                 self._set_status("watching")  # poll round done, watch is live
         if s.startswith("[END] "):
@@ -411,15 +417,30 @@ class ProfileRow(QFrame):
 
     # ---------- deletion guard ----------
 
-    def _round_ended(self):
+    def _round_ended(self) -> bool:
         """Evaluate the deletions unison held back during the round that
-        just finished (watch rounds and manual syncs alike)."""
+        just finished (watch rounds and manual syncs alike). Returns True
+        if THIS round held any deletions.
+
+        A round is a FULL scan (manual sync, or watch with the polling
+        fallback: -repeat 30 always re-lists everything) or a PARTIAL round
+        (fsmonitor watch: an event-triggered round only re-lists the paths
+        that changed, so an unrelated event or a spurious empty round must
+        not blank out deletions a previous round already found). Full
+        rounds replace the pending set; partial rounds only union new
+        entries in, and an empty partial round leaves prompted state alone.
+        """
         held, self._held_deletions = self._held_deletions, []
-        self._pending_deletions = {
+        this_round = {
             (rel, deletion_direction(self.profile["local"], rel)) for rel in held
         }
-        if not self._pending_deletions:
-            self._prompted_deletions.clear()
+        full_round = not self._last_watch or self._poll_fallback
+        if full_round:
+            self._pending_deletions = this_round
+            if not self._pending_deletions:
+                self._prompted_deletions.clear()
+        else:
+            self._pending_deletions |= this_round
         self._update_pending_badge()
         if self._pending_deletions - self._prompted_deletions:
             self._prompted_deletions |= self._pending_deletions
@@ -431,6 +452,7 @@ class ProfileRow(QFrame):
         if self.profile["last_sync"] - self._last_sync_saved >= 60:
             self.main.persist()
             self._last_sync_saved = self.profile["last_sync"]
+        return bool(this_round)
 
     def _update_pending_badge(self):
         n = len(self._pending_deletions)
@@ -507,9 +529,15 @@ class ProfileRow(QFrame):
         self.main.log(f"[{self.display_name()}] unison exited (code {code}).")
         tail = self._output_tail
         was_watch = self._last_watch
+        # the process exit is itself a round boundary (the only one for a
+        # manual sync, which prints no further "Sleeping for"/"Waiting for
+        # changes" line): flush whatever this round held BEFORE deciding
+        # whether exit 1 is a real failure, so held_ok reflects the CURRENT
+        # round's result rather than a possibly-stale _pending_deletions
+        round_held = self._round_ended()
         # exit 1 just means "some items skipped": with deletions held back
         # by the guard that is the expected, successful outcome
-        held_ok = code == 1 and self._pending_deletions
+        held_ok = code == 1 and round_held
         self._cleanup(failed=code != 0 and not held_ok)
 
         if code != 0 and ("Host key verification failed" in tail
