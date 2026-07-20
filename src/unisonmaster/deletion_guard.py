@@ -395,7 +395,15 @@ def offer_wipe_recovery(row):
         return
 
     def _done(code: int):
-        ok = "finished" if code == 0 else f"failed (code {code})"
+        if code == 0:
+            ok = "finished"
+        elif code == 1:
+            # -nodeletion on the restored-into root held some deletions
+            # (debris created there after the wipe): the restore itself
+            # succeeded, the held items are listed in the log above
+            ok = "finished (some deletions were held back — see the log)"
+        else:
+            ok = f"failed (code {code})"
         row.main.log(f"[{row.display_name()}] wipe recovery {ok}.")
 
     run_unison_job(row, p, row.main, args, _done)

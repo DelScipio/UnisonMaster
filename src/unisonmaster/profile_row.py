@@ -533,8 +533,16 @@ class ProfileRow(QFrame):
         # manual sync, which prints no further "Sleeping for"/"Waiting for
         # changes" line): flush whatever this round held BEFORE deciding
         # whether exit 1 is a real failure, so held_ok reflects the CURRENT
-        # round's result rather than a possibly-stale _pending_deletions
-        round_held = self._round_ended()
+        # round's result rather than a possibly-stale _pending_deletions.
+        # Only exits that completed a round count (0 = clean, 1 = skips):
+        # a failed connect, fatal abort (exit 3) or killed process finished
+        # no round — evaluating it would blank the pending badge, re-arm
+        # the auto-prompt and bump last_sync on a run that synced nothing.
+        if code in (0, 1) and _status != QProcess.ExitStatus.CrashExit:
+            round_held = self._round_ended()
+        else:
+            self._held_deletions = []
+            round_held = False
         # exit 1 just means "some items skipped": with deletions held back
         # by the guard that is the expected, successful outcome
         held_ok = code == 1 and round_held

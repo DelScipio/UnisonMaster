@@ -314,6 +314,25 @@ def test_exit_1_without_held_deletions_still_fails(row):
     assert row.status.toolTip() == "Last attempt failed"
 
 
+def test_failed_exit_does_not_reset_pending_state(row, monkeypatch):
+    """A failed connect / fatal abort (exit 3) completes no round: it must
+    not blank the badge, re-arm the auto-prompt, or bump last_sync."""
+    prompts = []
+    monkeypatch.setattr(row, "_open_deletions_dialog", lambda: prompts.append(1))
+    _feed_round(row, ["a.txt"])           # one held deletion, badge on
+    assert prompts == [1]
+    before_sync = row.profile.get("last_sync")
+
+    row._last_watch = False
+    row.process = QProcess(row)
+    row._on_finished(3, None)             # e.g. ssh down: no round completed
+    assert row._pending_deletions == {("a.txt", "local")}
+    assert row._prompted_deletions == {("a.txt", "local")}
+    assert "1 deletion pending" in row.pending_btn.text()
+    assert row.profile.get("last_sync") == before_sync
+    assert prompts == [1]                 # no re-prompt on reconnect churn
+
+
 def test_deletions_handled_prunes_pending(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
     _feed_round(row, ["a.txt", "b.txt"])
