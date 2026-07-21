@@ -98,3 +98,13 @@ def test_load_profiles_valid_round_trip_reports_zero_skips(cfg):
     cfg.save_profiles([PROFILE])
     assert cfg.load_profiles() == [PROFILE]
     assert cfg.skipped_profiles() == 0
+
+
+def test_ensure_assets_writes_app_icon(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "CHECK_SVG", tmp_path / "check.svg")
+    monkeypatch.setattr(config, "APP_ICON_SVG", tmp_path / "app-icon.svg")
+    config.ensure_assets()
+    text = (tmp_path / "app-icon.svg").read_text()
+    assert text.startswith("<svg")
+    assert "</svg>" in text

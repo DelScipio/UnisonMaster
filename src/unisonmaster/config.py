@@ -7,6 +7,7 @@ CONFIG_DIR = Path.home() / ".config" / "UnisonMaster"
 CONFIG_FILE = CONFIG_DIR / "profiles.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 CHECK_SVG = CONFIG_DIR / "check.svg"
+APP_ICON_SVG = CONFIG_DIR / "app-icon.svg"
 
 # global transfer settings, applied to every pair on the next unison start
 DEFAULT_SETTINGS = {
@@ -17,6 +18,19 @@ DEFAULT_SETTINGS = {
     "large_file_threshold_mb": 100,
     "deletion_guard": True,         # -nodeletion both roots + confirm dialog
 }
+
+_APP_ICON = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<rect width="64" height="64" rx="14" fill="#2f6feb"/>'
+    '<g fill="none" stroke="#ffffff" stroke-width="4" '
+    'stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M20 28 A14 14 0 0 1 44 22"/>'
+    '<path d="M44 36 A14 14 0 0 1 20 42"/>'
+    '</g>'
+    '<path fill="#ffffff" d="M43 15 l4 9 -10 0 z"/>'
+    '<path fill="#ffffff" d="M21 49 l-4 -9 10 0 z"/>'
+    '</svg>'
+)
 
 # a profile is usable only if it carries the roots ProfileRow dereferences
 REQUIRED_PROFILE_KEYS = ("local", "host", "user", "port", "remote")
@@ -32,6 +46,7 @@ def ensure_assets() -> None:
         '<path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke="white" stroke-width="2.2" '
         'fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>'
     )
+    APP_ICON_SVG.write_text(_APP_ICON)
 
 
 def load_profiles() -> list[dict]:
