@@ -75,3 +75,26 @@ def test_settings_unknown_keys_are_tolerated(cfg):
     loaded = cfg.load_settings()
     assert loaded["future_option"] == 1
     assert loaded["fast_ciphers"] is True
+
+
+def test_load_profiles_rejects_non_list(cfg):
+    cfg.CONFIG_FILE.write_text(json.dumps({"local": "/x"}))
+    assert cfg.load_profiles() == []
+
+
+def test_load_profiles_drops_non_dict_entries(cfg):
+    cfg.CONFIG_FILE.write_text(json.dumps([PROFILE, "garbage", 42]))
+    assert cfg.load_profiles() == [PROFILE]
+    assert cfg.skipped_profiles() == 2
+
+
+def test_load_profiles_drops_entries_missing_required_keys(cfg):
+    cfg.CONFIG_FILE.write_text(json.dumps([PROFILE, {"name": "no roots"}]))
+    assert cfg.load_profiles() == [PROFILE]
+    assert cfg.skipped_profiles() == 1
+
+
+def test_load_profiles_valid_round_trip_reports_zero_skips(cfg):
+    cfg.save_profiles([PROFILE])
+    assert cfg.load_profiles() == [PROFILE]
+    assert cfg.skipped_profiles() == 0

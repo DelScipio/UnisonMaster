@@ -9,7 +9,9 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 
-from .config import load_profiles, load_settings, save_profiles, save_settings
+from .config import (
+    load_profiles, load_settings, save_profiles, save_settings, skipped_profiles,
+)
 from .dialogs import ProfileDialog, SettingsDialog
 from .profile_row import ProfileRow
 
@@ -115,6 +117,13 @@ class MainWindow(QMainWindow):
         for profile in self.profiles:
             self._add_row(profile)
         self.update_toolbar()
+
+        skipped = skipped_profiles()
+        if skipped:
+            self.log(
+                f"Skipped {skipped} invalid saved profile"
+                f"{'s' if skipped != 1 else ''} in profiles.json."
+            )
 
     def add_profile(self):
         dlg = ProfileDialog(self)

@@ -18,6 +18,11 @@ DEFAULT_SETTINGS = {
     "deletion_guard": True,         # -nodeletion both roots + confirm dialog
 }
 
+# a profile is usable only if it carries the roots ProfileRow dereferences
+REQUIRED_PROFILE_KEYS = ("local", "host", "user", "port", "remote")
+
+_last_skipped = 0
+
 
 def ensure_assets() -> None:
     """Write runtime assets referenced by the stylesheet (QSS can't embed SVGs)."""
@@ -30,10 +35,29 @@ def ensure_assets() -> None:
 
 
 def load_profiles() -> list[dict]:
+    """Return only well-formed profiles; count and drop malformed ones so a
+    corrupt or hand-edited profiles.json can never crash startup. The file is
+    left untouched — a bad transient edit is not destroyed."""
+    global _last_skipped
+    _last_skipped = 0
     try:
-        return json.loads(CONFIG_FILE.read_text())
+        data = json.loads(CONFIG_FILE.read_text())
     except (OSError, json.JSONDecodeError):
         return []
+    if not isinstance(data, list):
+        return []
+    valid: list[dict] = []
+    for entry in data:
+        if isinstance(entry, dict) and all(k in entry for k in REQUIRED_PROFILE_KEYS):
+            valid.append(entry)
+        else:
+            _last_skipped += 1
+    return valid
+
+
+def skipped_profiles() -> int:
+    """How many entries the most recent load_profiles() dropped as malformed."""
+    return _last_skipped
 
 
 def save_profiles(profiles: list[dict]) -> None:
