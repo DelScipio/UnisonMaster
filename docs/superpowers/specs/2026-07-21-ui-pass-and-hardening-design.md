@@ -73,8 +73,11 @@ keep the six card buttons on one line at the minimum.
 `MainWindow._line_color()` matches `error`/`failed`/`warning`/… as bare
 substrings against every line, including per-file paths, so a file named
 `error.log` or a path containing `failed` is miscolored. Tighten to
-word-boundary matching (regex `\b(word)\b`) and keep the existing
-`$`-prefix (command) and success-phrase rules. This is pure formatting;
+token matching: a keyword colors a line only when it appears as a
+standalone whitespace-separated token (after stripping surrounding
+punctuation), so a path token like `error.log` or `src/failed_test.py`
+no longer matches while `Fatal error:` and `skipped:` still do. Keep the
+existing `$`-prefix (command) and success-phrase rules. This is pure formatting;
 covered by a small unit test on the now-extracted matching (the method is
 already `@staticmethod`, so it is directly testable).
 
