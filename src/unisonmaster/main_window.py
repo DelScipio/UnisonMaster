@@ -17,6 +17,15 @@ from .profile_row import ProfileRow
 
 PROGRESS_CYCLE_MS = 4000  # how often the status bar rotates between active syncs
 
+# log line coloring: a keyword colors a line only as a standalone token
+# (after stripping surrounding punctuation), so path tokens like "error.log"
+# are not miscolored. Success phrases stay substring matches (multi-word).
+_ERROR_WORDS = frozenset({"error", "fatal", "failed", "refused"})
+_WARN_WORDS = frozenset({"warning", "interrupted", "skipped", "retrying"})
+_SUCCESS_SNIPPETS = ("(code 0)", "synchronization complete",
+                     "nothing to do", "removed from known_hosts")
+_TOKEN_STRIP = ":.,;!()[]"
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -267,15 +276,14 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _line_color(line: str) -> str:
-        lower = line.lower()
         if line.startswith("$"):
             return "#7ec8ff"
-        if any(w in lower for w in ("error", "fatal", "failed", "refused")):
+        words = {tok.strip(_TOKEN_STRIP).lower() for tok in line.split()}
+        if words & _ERROR_WORDS:
             return "#ff6b6b"
-        if any(w in lower for w in ("warning", "interrupted", "skipped", "retrying")):
+        if words & _WARN_WORDS:
             return "#f0a24b"
-        if any(w in lower for w in ("(code 0)", "synchronization complete",
-                                    "nothing to do", "removed from known_hosts")):
+        if any(s in line.lower() for s in _SUCCESS_SNIPPETS):
             return "#6fcf7f"
         return "#c8d0da"
 

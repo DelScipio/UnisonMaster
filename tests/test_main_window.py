@@ -39,3 +39,27 @@ def test_empty_panel_returns_when_last_pair_is_removed(window):
     window._add_row(window.profiles[0])
     window.remove_row(window.rows[0])
     assert not window.empty_panel.isHidden()
+
+
+def test_line_color_file_named_error_is_not_red():
+    assert mw.MainWindow._line_color("error.log") != "#ff6b6b"
+
+
+def test_line_color_path_with_failed_is_not_red():
+    assert mw.MainWindow._line_color("[END] src/failed_test.py") != "#ff6b6b"
+
+
+def test_line_color_fatal_error_is_red():
+    assert mw.MainWindow._line_color("Fatal error: server died") == "#ff6b6b"
+
+
+def test_line_color_skipped_deletion_is_warning():
+    assert mw.MainWindow._line_color("skipped: foo (would delete a file)") == "#f0a24b"
+
+
+def test_line_color_command_is_blue():
+    assert mw.MainWindow._line_color("$ unison /a /b") == "#7ec8ff"
+
+
+def test_line_color_success_is_green():
+    assert mw.MainWindow._line_color("Synchronization complete (code 0)") == "#6fcf7f"
