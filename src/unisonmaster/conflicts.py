@@ -18,7 +18,10 @@ from PySide6.QtWidgets import (
     QScrollArea, QVBoxLayout, QWidget,
 )
 
-from .unison_cmd import cleanup_wrapper, common_args, process_env_and_sshcmd, roots
+from .config import load_settings
+from .unison_cmd import (
+    cleanup_wrapper, common_args, process_env_and_sshcmd, roots, ssh_base_options,
+)
 
 _ARROW_RE = re.compile(r"<[-=]\?[-=]>")
 _STATUS_WORDS = (
@@ -226,8 +229,8 @@ class ConflictsDialog(QDialog):
         if wrapper:
             self._wrappers.append(wrapper)
         program = wrapper or "ssh"
-        args = ["-p", str(p["port"]), "-o", "StrictHostKeyChecking=accept-new",
-                f"{p['user']}@{p['host']}", cmd]
+        args = (["-p", str(p["port"])] + ssh_base_options(load_settings())
+                + [f"{p['user']}@{p['host']}", cmd])
 
         proc = QProcess(self)
         proc.setProcessEnvironment(env)

@@ -35,23 +35,31 @@ def _control_dir() -> Path:
     return path
 
 
-def _ssh_options(settings: dict) -> str:
+def ssh_base_options(settings: dict) -> list[str]:
+    """The shared ssh -o options as a flat argv list, reused verbatim by the
+    unison -sshargs string and by direct ssh calls (conflicts stat), so the
+    two can never drift. Control sockets are shared per host: restarts,
+    conflict scans and repeated syncs skip the SSH handshake (and password)."""
     opts = [
-        "-o StrictHostKeyChecking=accept-new",
-        # share one authenticated connection per host: restarts, conflict
-        # scans and repeated syncs skip the SSH handshake (and password)
-        "-o ControlMaster=auto",
-        f"-o ControlPath={_control_dir()}/um-%C",
-        "-o ControlPersist=600",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ControlMaster=auto",
+        "-o", f"ControlPath={_control_dir()}/um-%C",
+        "-o", "ControlPersist=600",
         # detect dead connections in ~30 s so the watch supervisor restarts
-        "-o ServerAliveInterval=10",
-        "-o ServerAliveCountMax=3",
+        "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=3",
     ]
     if settings["fast_ciphers"]:
-        opts.append(f"-o Ciphers={_FAST_CIPHERS}")
+        opts += ["-o", f"Ciphers={_FAST_CIPHERS}"]
     if settings["ssh_compression"]:
-        opts.append("-o Compression=yes")
-    return " ".join(opts)
+        opts += ["-o", "Compression=yes"]
+    return opts
+
+
+def _ssh_options(settings: dict) -> str:
+    """The same options as one whitespace-joined string for unison -sshargs
+    (unison re-splits it on whitespace, so the socket path must be space-free)."""
+    return " ".join(ssh_base_options(settings))
 
 
 def common_args(profile: dict) -> list[str]:

@@ -58,6 +58,28 @@ def test_control_path_has_no_spaces(settings):
     assert control and " " not in control[0]
 
 
+def test_ssh_base_options_has_shared_master_opts(settings):
+    opts = uc.ssh_base_options(settings)
+    assert "ControlMaster=auto" in opts
+    assert any(o.startswith("ControlPath=") for o in opts)
+    assert "ControlPersist=600" in opts
+    assert "ServerAliveInterval=10" in opts
+    assert "ServerAliveCountMax=3" in opts
+    assert "StrictHostKeyChecking=accept-new" in opts
+
+
+def test_ssh_base_options_honors_cipher_and_compression_toggles(settings):
+    settings["fast_ciphers"] = False
+    settings["ssh_compression"] = True
+    opts = uc.ssh_base_options(settings)
+    assert not any(o.startswith("Ciphers=") for o in opts)
+    assert "Compression=yes" in opts
+
+
+def test_ssh_options_string_matches_base_list(settings):
+    assert uc._ssh_options(settings) == " ".join(uc.ssh_base_options(settings))
+
+
 def test_fast_ciphers_toggle(settings):
     assert "-o Ciphers=^aes128-gcm" in sshargs(uc.common_args(PROFILE))
     settings["fast_ciphers"] = False
