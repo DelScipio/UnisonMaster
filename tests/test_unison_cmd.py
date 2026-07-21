@@ -185,3 +185,20 @@ def test_deletion_guard_on_by_default_covers_both_exact_roots(settings):
 def test_deletion_guard_off_yields_no_flags(settings):
     settings["deletion_guard"] = False
     assert uc.deletion_guard_args(PROFILE) == []
+
+
+def test_sweep_stale_wrappers_removes_only_wrappers(tmp_path, monkeypatch):
+    monkeypatch.setattr(uc.tempfile, "gettempdir", lambda: str(tmp_path))
+    (tmp_path / "unison_ssh_abc.sh").write_text("#!/bin/sh\n")
+    (tmp_path / "unison_ssh_def.sh").write_text("#!/bin/sh\n")
+    keep = tmp_path / "important.txt"
+    keep.write_text("data")
+    uc.sweep_stale_wrappers()
+    assert not (tmp_path / "unison_ssh_abc.sh").exists()
+    assert not (tmp_path / "unison_ssh_def.sh").exists()
+    assert keep.exists()
+
+
+def test_sweep_stale_wrappers_never_raises_on_missing_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(uc.tempfile, "gettempdir", lambda: str(tmp_path / "missing"))
+    uc.sweep_stale_wrappers()  # must not raise

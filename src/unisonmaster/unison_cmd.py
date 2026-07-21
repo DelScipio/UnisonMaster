@@ -1,5 +1,6 @@
 """Shared helpers to build unison/ssh invocations from a profile."""
 
+import glob
 import os
 import stat
 import tempfile
@@ -113,6 +114,18 @@ def process_env_and_sshcmd(profile: dict) -> tuple[QProcessEnvironment, list[str
 
 def cleanup_wrapper(path: str | None):
     if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def sweep_stale_wrappers() -> None:
+    """Remove -sshcmd wrapper scripts left in the temp dir by a crashed run.
+    Only files matching unison's own 'unison_ssh_*.sh' prefix are touched;
+    assumes a single running instance. Never raises."""
+    pattern = os.path.join(tempfile.gettempdir(), "unison_ssh_*.sh")
+    for path in glob.glob(pattern):
         try:
             os.unlink(path)
         except OSError:
