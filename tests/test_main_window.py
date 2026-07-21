@@ -63,3 +63,8 @@ def test_line_color_command_is_blue():
 
 def test_line_color_success_is_green():
     assert mw.MainWindow._line_color("Synchronization complete (code 0)") == "#6fcf7f"
+
+
+def test_main_window_has_minimum_size(window):
+    assert window.minimumWidth() >= 640
+    assert window.minimumHeight() >= 420

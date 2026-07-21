@@ -32,25 +32,35 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("UnisonMaster")
         self.resize(900, 560)
+        self.setMinimumSize(640, 420)
         self.profiles = load_profiles()
         self.rows: list[ProfileRow] = []
 
         add_btn = QPushButton("Add folder")
         add_btn.setObjectName("accent")
         add_btn.clicked.connect(self.add_profile)
+        add_btn.setToolTip("Add a new local ⇄ remote folder pair")
 
         settings_btn = QPushButton("Settings")
         settings_btn.clicked.connect(self.open_settings)
+        settings_btn.setToolTip("Global transfer settings (applied on the next sync/watch)")
 
         self.select_btn = QPushButton("Select all")
+        self.select_btn.clicked.connect(self.toggle_select_all)
+        self.select_btn.setToolTip("Select or deselect every folder pair")
+
         self.sync_batch_btn = QPushButton("Sync all")
+        self.sync_batch_btn.clicked.connect(lambda: self._batch("sync"))
+        self.sync_batch_btn.setToolTip("Sync the selected pairs, or all pairs if none are selected")
+
         self.watch_batch_btn = QPushButton("Watch all")
+        self.watch_batch_btn.clicked.connect(lambda: self._batch("watch"))
+        self.watch_batch_btn.setToolTip("Watch the selected pairs, or all pairs if none are selected")
+
         stop_all_btn = QPushButton("Stop all")
         stop_all_btn.setObjectName("danger")
-        self.select_btn.clicked.connect(self.toggle_select_all)
-        self.sync_batch_btn.clicked.connect(lambda: self._batch("sync"))
-        self.watch_batch_btn.clicked.connect(lambda: self._batch("watch"))
         stop_all_btn.clicked.connect(self.stop_all)
+        stop_all_btn.setToolTip("Stop every running sync and watch")
 
         toolbar = QHBoxLayout()
         toolbar.addWidget(add_btn)
