@@ -1,11 +1,13 @@
 """Main window: toolbar, folder-pair list, and log console."""
 
+from collections import deque
 from datetime import datetime
 from html import escape
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 
@@ -39,11 +41,13 @@ class MainWindow(QMainWindow):
         add_btn = QPushButton("Add folder")
         add_btn.setObjectName("accent")
         add_btn.clicked.connect(self.add_profile)
-        add_btn.setToolTip("Add a new local ⇄ remote folder pair")
+        add_btn.setShortcut("Ctrl+N")
+        add_btn.setToolTip("Add a new local ⇄ remote folder pair (Ctrl+N)")
 
         settings_btn = QPushButton("Settings")
         settings_btn.clicked.connect(self.open_settings)
-        settings_btn.setToolTip("Global transfer settings (applied on the next sync/watch)")
+        settings_btn.setShortcut("Ctrl+,")
+        settings_btn.setToolTip("Global transfer settings (applied on the next sync/watch) (Ctrl+,)")
 
         self.select_btn = QPushButton("Select all")
         self.select_btn.clicked.connect(self.toggle_select_all)
@@ -51,7 +55,9 @@ class MainWindow(QMainWindow):
 
         self.sync_batch_btn = QPushButton("Sync all")
         self.sync_batch_btn.clicked.connect(lambda: self._batch("sync"))
-        self.sync_batch_btn.setToolTip("Sync the selected pairs, or all pairs if none are selected")
+        self.sync_batch_btn.setShortcut("Ctrl+Shift+S")
+        self.sync_batch_btn.setToolTip(
+            "Sync the selected pairs, or all pairs if none are selected (Ctrl+Shift+S)")
 
         self.watch_batch_btn = QPushButton("Watch all")
         self.watch_batch_btn.clicked.connect(lambda: self._batch("watch"))
@@ -60,7 +66,10 @@ class MainWindow(QMainWindow):
         stop_all_btn = QPushButton("Stop all")
         stop_all_btn.setObjectName("danger")
         stop_all_btn.clicked.connect(self.stop_all)
-        stop_all_btn.setToolTip("Stop every running sync and watch")
+        stop_all_btn.setShortcut("Ctrl+.")
+        stop_all_btn.setToolTip("Stop every running sync and watch (Ctrl+.)")
+
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
 
         toolbar = QHBoxLayout()
         toolbar.addWidget(add_btn)
@@ -87,16 +96,25 @@ class MainWindow(QMainWindow):
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(5000)
+        # every logged line kept as (html, plaintext) so the filter can rebuild
+        # the view without re-running the syncs that produced it
+        self._log_entries: deque[tuple[str, str]] = deque(maxlen=5000)
 
         log_title = QLabel("Log")
         log_title.setObjectName("subtle")
+        self.log_filter = QLineEdit()
+        self.log_filter.setPlaceholderText("Filter…")
+        self.log_filter.setClearButtonEnabled(True)
+        self.log_filter.setMaximumWidth(220)
+        self.log_filter.textChanged.connect(self._apply_log_filter)
         clear_btn = QPushButton("Clear")
         clear_btn.setObjectName("chip")
-        clear_btn.clicked.connect(self.log_view.clear)
+        clear_btn.clicked.connect(self._clear_log)
         log_header = QHBoxLayout()
         log_header.setContentsMargins(4, 0, 4, 0)
         log_header.addWidget(log_title)
         log_header.addStretch()
+        log_header.addWidget(self.log_filter)
         log_header.addWidget(clear_btn)
         log_panel = QWidget()
         log_layout = QVBoxLayout(log_panel)
@@ -297,19 +315,40 @@ class MainWindow(QMainWindow):
             return "#6fcf7f"
         return "#c8d0da"
 
+    def _matches_filter(self, line: str) -> bool:
+        needle = self.log_filter.text().strip().lower()
+        return not needle or needle in line.lower()
+
+    def _scroll_log_to_end(self):
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
     def log(self, text: str, raw: bool = False):
         stamp = "" if raw else (
             f'<span style="color:#5c6570;">[{datetime.now().strftime("%H:%M:%S")}]</span> '
         )
+        appended = False
         for line in text.rstrip().splitlines():
             if not line.strip():
                 continue
-            self.log_view.appendHtml(
-                f'{stamp}<span style="color:{self._line_color(line)};">{escape(line)}</span>'
-            )
-        self.log_view.verticalScrollBar().setValue(
-            self.log_view.verticalScrollBar().maximum()
-        )
+            html = f'{stamp}<span style="color:{self._line_color(line)};">{escape(line)}</span>'
+            self._log_entries.append((html, line))
+            if self._matches_filter(line):
+                self.log_view.appendHtml(html)
+                appended = True
+        if appended:
+            self._scroll_log_to_end()
+
+    def _apply_log_filter(self):
+        self.log_view.clear()
+        for html, line in self._log_entries:
+            if self._matches_filter(line):
+                self.log_view.appendHtml(html)
+        self._scroll_log_to_end()
+
+    def _clear_log(self):
+        self._log_entries.clear()
+        self.log_view.clear()
 
     def closeEvent(self, event):
         active = [r.display_name() for r in self.rows

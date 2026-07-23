@@ -68,3 +68,32 @@ def test_line_color_success_is_green():
 def test_main_window_has_minimum_size(window):
     assert window.minimumWidth() >= 640
     assert window.minimumHeight() >= 420
+
+
+def test_log_filter_hides_nonmatching_lines(window):
+    window.log("syncing apple.txt", raw=True)
+    window.log("syncing banana.txt", raw=True)
+    window.log_filter.setText("apple")
+    shown = window.log_view.toPlainText()
+    assert "apple.txt" in shown
+    assert "banana.txt" not in shown
+    # clearing the filter brings every buffered line back
+    window.log_filter.setText("")
+    shown = window.log_view.toPlainText()
+    assert "apple.txt" in shown and "banana.txt" in shown
+
+
+def test_log_filter_applies_to_new_lines(window):
+    window.log_filter.setText("keep")
+    window.log("keep this one", raw=True)
+    window.log("drop that one", raw=True)
+    shown = window.log_view.toPlainText()
+    assert "keep this one" in shown
+    assert "drop that one" not in shown
+
+
+def test_clear_log_empties_buffer_and_view(window):
+    window.log("something", raw=True)
+    window._clear_log()
+    assert window.log_view.toPlainText() == ""
+    assert len(window._log_entries) == 0

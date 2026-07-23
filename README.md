@@ -22,10 +22,10 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 - **Conflict manager** — per-pair *Conflicts* button scans the pair without propagating anything, lists files changed on both sides with local/remote modification times (newest highlighted), and resolves each file — or all of them — in either direction (`local ➜ remote` / `remote ➜ local`).
 - **Ignore patterns** — free-form editor in native Unison syntax (`Name`, `Path`, `Regex`) plus a wizard with live preview, wildcard help, file/folder pickers, and one-click presets (`.git`, `node_modules`, `__pycache__`, …).
 - **Ignore packs** — browse the [github/gitignore](https://github.com/github/gitignore) template database (~250 templates: Python, Node, Rust, IDEs, OSes, …) with search-as-you-type, preview each template converted to Unison syntax, and insert it in one click; templates are cached for a week so it also works offline (negations `!` and `a/**/b` globs are skipped and reported, since `-ignore` can't express them).
-- **Batch actions** — smart toolbar buttons that act on the checked selection, or on everything when nothing is selected; select/deselect all; stop all.
+- **Batch actions** — smart toolbar buttons that act on the checked selection, or on everything when nothing is selected; select/deselect all; stop all. Keyboard shortcuts: add folder (`Ctrl+N`), settings (`Ctrl+,`), sync all (`Ctrl+Shift+S`), stop all (`Ctrl+.`), quit (`Ctrl+Q`).
 - **Host key changes** — detects the classic `Host key verification failed` after a server rebuild and offers to clean the stale `known_hosts` entry (`ssh-keygen -R`) and retry, with an explicit MITM warning.
 - **Password or key auth** — SSH keys by default; optional password auth via `sshpass` (passed through the `SSHPASS` environment variable, never on the command line).
-- **Live log** — timestamped, color-coded output console (commands, errors, warnings, successes).
+- **Live log** — timestamped, color-coded output console (commands, errors, warnings, successes), with a live substring filter to narrow the view without losing buffered lines.
 
 ## Requirements
 
