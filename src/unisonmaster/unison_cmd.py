@@ -6,7 +6,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QProcessEnvironment
+from PySide6.QtCore import QProcess, QProcessEnvironment
 
 from .config import CONFIG_DIR, load_settings
 
@@ -118,6 +118,25 @@ def process_env_and_sshcmd(profile: dict) -> tuple[QProcessEnvironment, list[str
     if password:
         env.insert("SSHPASS", password)
     return env, ["-sshcmd", wrapper.name], wrapper.name
+
+
+def prepare_unison_process(
+    parent, profile: dict
+) -> tuple[QProcess, str, list[str]]:
+    """A configured (environment + merged channels) but not-yet-started
+    unison QProcess, plus its throwaway -sshcmd wrapper path and the extra
+    argv (``-sshcmd <wrapper>``) to append after the unison flags.
+
+    The caller wires the signals it needs, starts the process with
+    ``proc.start("unison", args + extra)``, and unlinks the wrapper (via
+    cleanup_wrapper) once the process has finished. Centralises the
+    env/wrapper/channel boilerplate shared by every unison invocation.
+    """
+    env, extra, wrapper = process_env_and_sshcmd(profile)
+    proc = QProcess(parent)
+    proc.setProcessEnvironment(env)
+    proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+    return proc, wrapper, extra
 
 
 def cleanup_wrapper(path: str | None):

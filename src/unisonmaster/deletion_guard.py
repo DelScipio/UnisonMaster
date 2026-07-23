@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from .unison_cmd import cleanup_wrapper, common_args, process_env_and_sshcmd, roots
+from .unison_cmd import cleanup_wrapper, common_args, prepare_unison_process, roots
 
 _SKIPPED_DELETE_RE = re.compile(r"^\s*skipped: (.+) \(would delete .*\)\s*$")
 _WIPE_SNIPPET = "has been completely emptied"
@@ -119,10 +119,7 @@ def _paths_of(args: list[str]) -> list[str]:
 def run_unison_job(parent, profile: dict, main, args: list[str], on_done):
     """One-shot unison QProcess with the usual env/sshcmd wrapper; logs the
     merged output and calls on_done(exit_code)."""
-    env, extra, wrapper = process_env_and_sshcmd(profile)
-    proc = QProcess(parent)
-    proc.setProcessEnvironment(env)
-    proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+    proc, wrapper, extra = prepare_unison_process(parent, profile)
     proc.readyReadStandardOutput.connect(
         lambda: main.log(
             bytes(proc.readAllStandardOutput()).decode(errors="replace"), raw=True))

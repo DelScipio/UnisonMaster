@@ -22,7 +22,7 @@ from .deletion_guard import (
 from .dialogs import IgnoresDialog, ProfileDialog
 from .status_text import state_label, transfer_activity
 from .unison_cmd import (
-    cleanup_wrapper, common_args, deletion_guard_args, process_env_and_sshcmd, roots,
+    cleanup_wrapper, common_args, deletion_guard_args, prepare_unison_process, roots,
 )
 
 # transfer progress lines rewritten in place by unison, e.g.
@@ -330,16 +330,11 @@ class ProfileRow(QFrame):
             self.watch_btn.setChecked(watch)
             return
 
-        proc = QProcess(self)
+        proc, wrapper, extra = prepare_unison_process(self, self.profile)
         program = "unison"
-        args = self._unison_args(watch)
-
-        env, extra, wrapper = process_env_and_sshcmd(self.profile)
+        args = self._unison_args(watch) + extra
         self._askpass_file = wrapper
-        args += extra
 
-        proc.setProcessEnvironment(env)
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.readyReadStandardOutput.connect(lambda: self._on_output(proc))
         proc.finished.connect(self._on_finished)
         proc.errorOccurred.connect(self._on_error)

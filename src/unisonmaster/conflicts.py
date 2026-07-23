@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
 
 from .config import load_settings
 from .unison_cmd import (
-    cleanup_wrapper, common_args, process_env_and_sshcmd, roots, ssh_base_options,
+    cleanup_wrapper, common_args, prepare_unison_process, process_env_and_sshcmd,
+    roots, ssh_base_options,
 )
 
 _ARROW_RE = re.compile(r"<[-=]\?[-=]>")
@@ -146,15 +147,12 @@ class ConflictsDialog(QDialog):
         self.info.setText("Scanning for conflicts…")
         self._set_actions_enabled(False)
 
-        env, extra, wrapper = process_env_and_sshcmd(self.profile)
+        proc, wrapper, extra = prepare_unison_process(self, self.profile)
         if wrapper:
             self._wrappers.append(wrapper)
         args = (roots(self.profile) + ["-ui", "text", "-dumbtty"]
                 + common_args(self.profile) + extra)
 
-        proc = QProcess(self)
-        proc.setProcessEnvironment(env)
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._scan_out = ""
         proc.readyReadStandardOutput.connect(
             lambda: self._collect_scan_output(proc))
@@ -320,7 +318,7 @@ class ConflictsDialog(QDialog):
         for rel in paths:
             args += ["-path", rel]
 
-        env, extra, wrapper = process_env_and_sshcmd(p)
+        proc, wrapper, extra = prepare_unison_process(self, p)
         if wrapper:
             self._wrappers.append(wrapper)
         args += extra
@@ -331,9 +329,6 @@ class ConflictsDialog(QDialog):
         self._set_actions_enabled(False)
         self.main.log(f"[{self.row.display_name()}] resolving {n} conflict(s), {arrow}.")
 
-        proc = QProcess(self)
-        proc.setProcessEnvironment(env)
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.readyReadStandardOutput.connect(
             lambda: self.main.log(
                 bytes(proc.readAllStandardOutput()).decode(errors="replace"), raw=True))
