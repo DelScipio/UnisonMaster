@@ -38,24 +38,24 @@ def row(qapp):
     main = StubMain()
     r = ProfileRow(main, dict(PROFILE))
     yield r
-    r._retry_timer.stop()
+    r.engine._retry_timer.stop()
     r.deleteLater()
 
 
 def _fail_watch_process(row):
     """Simulate a watch-mode unison process dying with a nonzero exit."""
     row.watch_btn.setChecked(True)
-    row._last_watch = True
-    row._stopping = False
-    row._start_time = time.monotonic()
-    row.process = QProcess(row)
-    row._on_finished(1, None)
+    row.engine._last_watch = True
+    row.engine._stopping = False
+    row.engine._start_time = time.monotonic()
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(1, None)
 
 
 def test_watch_failure_schedules_single_retry_timer(row):
     _fail_watch_process(row)
-    assert row._retry_timer.isActive()
-    assert row._retry_timer.isSingleShot()
+    assert row.engine._retry_timer.isActive()
+    assert row.engine._retry_timer.isSingleShot()
 
 
 def test_no_duplicate_retry_chains(row, qapp):
@@ -65,18 +65,18 @@ def test_no_duplicate_retry_chains(row, qapp):
     _fail_watch_process(row)
 
     # retry fires while a manual process is running -> deferred
-    row.process = QProcess(row)
-    row._restart_watch()
-    assert row._retry_timer.isActive()
+    row.engine.process = QProcess(row)
+    row.engine._restart_watch()
+    assert row.engine._retry_timer.isActive()
 
     # that process dies too -> reschedules; must still be the one timer
-    row._on_finished(1, None)
-    assert row._retry_timer.isActive()
+    row.engine._on_finished(1, None)
+    assert row.engine._retry_timer.isActive()
 
     starts = []
-    row._start_unison = lambda watch: starts.append(watch)
-    row._retry_timer.stop()
-    row._retry_timer.start(0)  # fire the pending retry now
+    row.engine._start_unison = lambda watch: starts.append(watch)
+    row.engine._retry_timer.stop()
+    row.engine._retry_timer.start(0)  # fire the pending retry now
     for _ in range(10):
         qapp.processEvents()
     assert starts == [True]
@@ -84,9 +84,9 @@ def test_no_duplicate_retry_chains(row, qapp):
 
 def test_stop_watch_cancels_pending_retry(row):
     _fail_watch_process(row)
-    assert row._retry_timer.isActive()
+    assert row.engine._retry_timer.isActive()
     row.stop_watch()
-    assert not row._retry_timer.isActive()
+    assert not row.engine._retry_timer.isActive()
 
 
 def test_retry_state_is_visible_not_green(row):
@@ -95,26 +95,26 @@ def test_retry_state_is_visible_not_green(row):
 
 
 def test_connected_line_is_logged(row):
-    row._handle_line("Connected [//abc//ws/Test -> //fedora//home/x/Test]")
+    row.engine._handle_line("Connected [//abc//ws/Test -> //fedora//home/x/Test]")
     assert any("Connected [" in line for line in row.main.lines)
 
 
 def test_steady_watch_sets_watching_status(row):
-    row._last_watch = True
-    row.process = QProcess(row)
+    row.engine._last_watch = True
+    row.engine.process = QProcess(row)
     row._set_status("running")
-    row._handle_line("Waiting for changes from server")
+    row.engine._handle_line("Waiting for changes from server")
     assert row.status.toolTip() == "Watching for changes"
-    row.process = None
+    row.engine.process = None
 
 
 def test_poll_round_complete_sets_watching_status(row):
-    row._last_watch = True
-    row.process = QProcess(row)
+    row.engine._last_watch = True
+    row.engine.process = QProcess(row)
     row._set_status("running")
-    row._handle_line("Synchronization complete at 01:18:06  (1 item transferred)")
+    row.engine._handle_line("Synchronization complete at 01:18:06  (1 item transferred)")
     assert row.status.toolTip() == "Watching for changes"
-    row.process = None
+    row.engine.process = None
 
 
 def test_start_watch_when_already_watching_logs_a_hint(row):
@@ -125,28 +125,28 @@ def test_start_watch_when_already_watching_logs_a_hint(row):
 
 def test_scan_spinner_lines_are_not_logged(row):
     for ch in "\\|/-":
-        row._handle_line(f"{ch} GammaSegmenter/RawSets/_consumed/bs80k/638.jpg")
+        row.engine._handle_line(f"{ch} GammaSegmenter/RawSets/_consumed/bs80k/638.jpg")
     assert row.main.lines == []
 
 
 def test_poll_sleep_chatter_is_not_logged(row):
-    row._handle_line("Sleeping for 30 seconds...")
+    row.engine._handle_line("Sleeping for 30 seconds...")
     assert row.main.lines == []
 
 
 def test_nothing_to_do_is_quiet_in_watch_mode_but_sets_watching(row):
-    row._last_watch = True
-    row.process = QProcess(row)
+    row.engine._last_watch = True
+    row.engine.process = QProcess(row)
     row._set_status("running")
-    row._handle_line("Nothing to do: replicas have not changed since last sync.")
+    row.engine._handle_line("Nothing to do: replicas have not changed since last sync.")
     assert row.status.toolTip() == "Watching for changes"
     assert row.main.lines == []
-    row.process = None
+    row.engine.process = None
 
 
 def test_nothing_to_do_is_logged_for_manual_sync(row):
-    row._last_watch = False
-    row._handle_line("Nothing to do: replicas have not changed since last sync.")
+    row.engine._last_watch = False
+    row.engine._handle_line("Nothing to do: replicas have not changed since last sync.")
     assert any("Nothing to do" in line for line in row.main.lines)
 
 
@@ -157,55 +157,55 @@ def test_backoff_doubles_and_caps_at_60(row):
     delays = []
     for _ in range(6):
         _fail_watch_process(row)          # fast failure (ran < 120 s)
-        delays.append(row._retry_timer.interval() // 1000)
-        row._retry_timer.stop()
+        delays.append(row.engine._retry_timer.interval() // 1000)
+        row.engine._retry_timer.stop()
     assert delays == [5, 10, 20, 40, 60, 60]
 
 
 def test_backoff_resets_after_healthy_run(row):
     for _ in range(3):
         _fail_watch_process(row)          # escalate the backoff to 40 s
-        row._retry_timer.stop()
+        row.engine._retry_timer.stop()
     row.watch_btn.setChecked(True)
-    row._last_watch = True
-    row._stopping = False
-    row._start_time = time.monotonic() - 300   # ran > 120 s: healthy run
-    row.process = QProcess(row)
-    row._on_finished(1, None)
-    assert row._retry_timer.interval() == 5000  # back to the 5 s floor
-    assert row._restart_delay == 5
-    row._retry_timer.stop()
+    row.engine._last_watch = True
+    row.engine._stopping = False
+    row.engine._start_time = time.monotonic() - 300   # ran > 120 s: healthy run
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(1, None)
+    assert row.engine._retry_timer.interval() == 5000  # back to the 5 s floor
+    assert row.engine._restart_delay == 5
+    row.engine._retry_timer.stop()
 
 
 def test_fsmonitor_fallback_restarts_immediately_in_poll_mode(row):
     starts = []
-    row._start_unison = lambda watch: starts.append(watch)
+    row.engine._start_unison = lambda watch: starts.append(watch)
     row.watch_btn.setChecked(True)
-    row._last_watch = True
-    row._stopping = False
-    row._start_time = time.monotonic()
-    row._output_tail = "Fatal error: No file monitoring helper program found"
-    row.process = QProcess(row)
-    row._on_finished(3, None)
-    assert row._poll_fallback is True
+    row.engine._last_watch = True
+    row.engine._stopping = False
+    row.engine._start_time = time.monotonic()
+    row.engine._output_tail = "Fatal error: No file monitoring helper program found"
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(3, None)
+    assert row.engine._poll_fallback is True
     assert starts == [True]               # instant restart, no backoff wait
-    assert not row._retry_timer.isActive()
+    assert not row.engine._retry_timer.isActive()
 
 
 def test_fsmonitor_fallback_triggers_only_once(row):
     starts = []
-    row._start_unison = lambda watch: starts.append(watch)
-    row._poll_fallback = True             # fallback already engaged
+    row.engine._start_unison = lambda watch: starts.append(watch)
+    row.engine._poll_fallback = True             # fallback already engaged
     row.watch_btn.setChecked(True)
-    row._last_watch = True
-    row._stopping = False
-    row._start_time = time.monotonic()
-    row._output_tail = "Fatal error: No file monitoring helper program found"
-    row.process = QProcess(row)
-    row._on_finished(3, None)
+    row.engine._last_watch = True
+    row.engine._stopping = False
+    row.engine._start_time = time.monotonic()
+    row.engine._output_tail = "Fatal error: No file monitoring helper program found"
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(3, None)
     assert starts == []                   # second time: normal retry path
-    assert row._retry_timer.isActive()
-    row._retry_timer.stop()
+    assert row.engine._retry_timer.isActive()
+    row.engine._retry_timer.stop()
 
 
 def test_poll_fallback_switches_repeat_flag(row, monkeypatch, tmp_path):
@@ -214,11 +214,11 @@ def test_poll_fallback_switches_repeat_flag(row, monkeypatch, tmp_path):
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(uc, "load_settings", lambda: dict(DEFAULT_SETTINGS))
-    row._poll_fallback = False
-    assert row._unison_args(watch=True)[-2:] == ["-repeat", "watch"]
-    row._poll_fallback = True
-    assert row._unison_args(watch=True)[-2:] == ["-repeat", "30"]
-    assert "-repeat" not in row._unison_args(watch=False)
+    row.engine._poll_fallback = False
+    assert row.engine._unison_args(watch=True)[-2:] == ["-repeat", "watch"]
+    row.engine._poll_fallback = True
+    assert row.engine._unison_args(watch=True)[-2:] == ["-repeat", "30"]
+    assert "-repeat" not in row.engine._unison_args(watch=False)
 
 
 # ---------- deletion guard ----------
@@ -240,7 +240,7 @@ def _guard_settings(monkeypatch, tmp_path, on=True):
 
 def test_unison_args_include_nodeletion_on_both_roots(row, monkeypatch, tmp_path):
     _guard_settings(monkeypatch, tmp_path)
-    args = row._unison_args(watch=False)
+    args = row.engine._unison_args(watch=False)
     idx = [i for i, a in enumerate(args) if a == "-nodeletion"]
     assert [args[i + 1] for i in idx] == [
         "/tmp/does-not-matter", "ssh://dev@example:22//ws/Test"]
@@ -248,18 +248,18 @@ def test_unison_args_include_nodeletion_on_both_roots(row, monkeypatch, tmp_path
 
 def test_unison_args_without_guard_when_disabled(row, monkeypatch, tmp_path):
     _guard_settings(monkeypatch, tmp_path, on=False)
-    assert "-nodeletion" not in row._unison_args(watch=False)
+    assert "-nodeletion" not in row.engine._unison_args(watch=False)
 
 
 def _feed_round(row, rels):
     """Real unison transcript order: the summary line comes first, the
     'skipped:' lines are printed AFTER it, and the round is only evaluated
     at the boundary that follows (here: a manual-sync process exit)."""
-    row._handle_line(ROUND_END)
+    row.engine._handle_line(ROUND_END)
     for rel in rels:
-        row._handle_line(SKIPPED.format(rel))
-    row.process = QProcess(row)
-    row._on_finished(1 if rels else 0, None)
+        row.engine._handle_line(SKIPPED.format(rel))
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(1 if rels else 0, None)
 
 
 def test_held_deletions_show_badge_and_prompt_once(row, monkeypatch):
@@ -281,11 +281,11 @@ def test_held_deletions_show_badge_and_prompt_once(row, monkeypatch):
 def test_clean_round_clears_pending_state(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
     _feed_round(row, ["a.txt"])
-    assert row._pending_deletions
+    assert row.engine._pending_deletions
     # a later FULL round (manual sync) with nothing held clears pending state
     _feed_round(row, [])
-    assert not row._pending_deletions
-    assert not row._prompted_deletions
+    assert not row.engine._pending_deletions
+    assert not row.engine._prompted_deletions
     assert row.pending_btn.isHidden()
 
 
@@ -295,22 +295,22 @@ def test_direction_uses_local_existence(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(r, "_open_deletions_dialog", lambda: None)
     (tmp_path / "kept.txt").write_text("x")
     _feed_round(r, ["kept.txt", "gone.txt"])
-    assert r._pending_deletions == {("kept.txt", "remote"), ("gone.txt", "local")}
-    r._retry_timer.stop()
+    assert r.engine._pending_deletions == {("kept.txt", "remote"), ("gone.txt", "local")}
+    r.engine._retry_timer.stop()
     r.deleteLater()
 
 
 def test_exit_1_with_held_deletions_is_not_a_failure(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
-    row._last_watch = False
+    row.engine._last_watch = False
     _feed_round(row, ["a.txt"])
     assert row.status.toolTip() != "Last attempt failed"
 
 
 def test_exit_1_without_held_deletions_still_fails(row):
-    row._last_watch = False
-    row.process = QProcess(row)
-    row._on_finished(1, None)
+    row.engine._last_watch = False
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(1, None)
     assert row.status.toolTip() == "Last attempt failed"
 
 
@@ -323,11 +323,11 @@ def test_failed_exit_does_not_reset_pending_state(row, monkeypatch):
     assert prompts == [1]
     before_sync = row.profile.get("last_sync")
 
-    row._last_watch = False
-    row.process = QProcess(row)
-    row._on_finished(3, None)             # e.g. ssh down: no round completed
-    assert row._pending_deletions == {("a.txt", "local")}
-    assert row._prompted_deletions == {("a.txt", "local")}
+    row.engine._last_watch = False
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(3, None)             # e.g. ssh down: no round completed
+    assert row.engine._pending_deletions == {("a.txt", "local")}
+    assert row.engine._prompted_deletions == {("a.txt", "local")}
     assert "1 deletion pending" in row.pending_btn.text()
     assert row.profile.get("last_sync") == before_sync
     assert prompts == [1]                 # no re-prompt on reconnect churn
@@ -337,10 +337,10 @@ def test_deletions_handled_prunes_pending(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
     _feed_round(row, ["a.txt", "b.txt"])
     row.deletions_handled(["a.txt"])
-    assert row._pending_deletions == {("b.txt", "local")}
+    assert row.engine._pending_deletions == {("b.txt", "local")}
     assert "1 deletion pending" in row.pending_btn.text()
     row.deletions_handled(["b.txt"])
-    assert not row._pending_deletions
+    assert not row.engine._pending_deletions
     assert row.pending_btn.isHidden()
 
 
@@ -348,45 +348,45 @@ def _feed_watch_round(row, rels, boundary):
     """Real transcript order for a watch round: summary, then the skipped
     lines, then the boundary line that ends the round (poll: 'Sleeping for
     30 seconds...'; fsmonitor: 'Waiting for changes from server')."""
-    row._last_watch = True
-    row.process = QProcess(row)
-    row._handle_line(ROUND_END)
+    row.engine._last_watch = True
+    row.engine.process = QProcess(row)
+    row.engine._handle_line(ROUND_END)
     for rel in rels:
-        row._handle_line(SKIPPED.format(rel))
-    row._handle_line(boundary)
+        row.engine._handle_line(SKIPPED.format(rel))
+    row.engine._handle_line(boundary)
 
 
 def test_polling_watch_round_evaluates_on_sleeping_for_line(row, monkeypatch):
     prompts = []
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: prompts.append(1))
-    row._poll_fallback = True
+    row.engine._poll_fallback = True
     _feed_watch_round(row, ["a.txt"], SLEEPING)
-    assert row._pending_deletions == {("a.txt", "local")}
+    assert row.engine._pending_deletions == {("a.txt", "local")}
     assert prompts == [1]
-    row.process = None
+    row.engine.process = None
 
 
 def test_polling_watch_clean_round_clears_pending_state(row, monkeypatch):
     """Polling rounds are full scans (unlike fsmonitor's partial rounds):
     a clean round after one with held deletions replaces the pending set."""
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
-    row._poll_fallback = True
+    row.engine._poll_fallback = True
     _feed_watch_round(row, ["a.txt"], SLEEPING)
-    assert row._pending_deletions
+    assert row.engine._pending_deletions
     _feed_watch_round(row, [], SLEEPING)
-    assert not row._pending_deletions
-    assert not row._prompted_deletions
-    row.process = None
+    assert not row.engine._pending_deletions
+    assert not row.engine._prompted_deletions
+    row.engine.process = None
 
 
 def test_fsmonitor_watch_round_evaluates_on_waiting_for_changes_line(row, monkeypatch):
     prompts = []
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: prompts.append(1))
-    row._poll_fallback = False
+    row.engine._poll_fallback = False
     _feed_watch_round(row, ["a.txt"], WAITING)
-    assert row._pending_deletions == {("a.txt", "local")}
+    assert row.engine._pending_deletions == {("a.txt", "local")}
     assert prompts == [1]
-    row.process = None
+    row.engine.process = None
 
 
 def test_fsmonitor_partial_round_unions_instead_of_replacing(row, monkeypatch):
@@ -395,33 +395,33 @@ def test_fsmonitor_partial_round_unions_instead_of_replacing(row, monkeypatch):
     into the pending set (and keep the badge/prompted state), not replace it
     with an empty result."""
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
-    row._poll_fallback = False
+    row.engine._poll_fallback = False
     _feed_watch_round(row, ["a.txt"], WAITING)
-    assert row._pending_deletions == {("a.txt", "local")}
-    assert row._prompted_deletions == {("a.txt", "local")}
+    assert row.engine._pending_deletions == {("a.txt", "local")}
+    assert row.engine._prompted_deletions == {("a.txt", "local")}
 
     # spurious round: unrelated file event, unison re-lists nothing held
     _feed_watch_round(row, [], WAITING)
-    assert row._pending_deletions == {("a.txt", "local")}   # not cleared
-    assert row._prompted_deletions == {("a.txt", "local")}  # not cleared
+    assert row.engine._pending_deletions == {("a.txt", "local")}   # not cleared
+    assert row.engine._prompted_deletions == {("a.txt", "local")}  # not cleared
     assert not row.pending_btn.isHidden()
 
     # a second, different held deletion shows up in a later partial round
     _feed_watch_round(row, ["b.txt"], WAITING)
-    assert row._pending_deletions == {("a.txt", "local"), ("b.txt", "local")}
-    row.process = None
+    assert row.engine._pending_deletions == {("a.txt", "local"), ("b.txt", "local")}
+    row.engine.process = None
 
 
 def test_fsmonitor_partial_round_pruned_only_via_deletions_handled(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
-    row._poll_fallback = False
+    row.engine._poll_fallback = False
     _feed_watch_round(row, ["a.txt", "b.txt"], WAITING)
     row.deletions_handled(["a.txt"])
-    assert row._pending_deletions == {("b.txt", "local")}
+    assert row.engine._pending_deletions == {("b.txt", "local")}
     # an empty partial round afterwards must not wipe the remaining item
     _feed_watch_round(row, [], WAITING)
-    assert row._pending_deletions == {("b.txt", "local")}
-    row.process = None
+    assert row.engine._pending_deletions == {("b.txt", "local")}
+    row.engine.process = None
 
 
 def test_wipe_abort_stops_watch_and_offers_recovery(row, monkeypatch):
@@ -429,28 +429,28 @@ def test_wipe_abort_stops_watch_and_offers_recovery(row, monkeypatch):
     offers = []
     monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r: offers.append(r))
     row.watch_btn.setChecked(True)
-    row._last_watch = True
-    row._stopping = False
-    row._start_time = time.monotonic()
-    row._output_tail = (
+    row.engine._last_watch = True
+    row.engine._stopping = False
+    row.engine._start_time = time.monotonic()
+    row.engine._output_tail = (
         "The root of one of the replicas has been completely emptied.\nAborting...")
-    row.process = QProcess(row)
-    row._on_finished(3, None)
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(3, None)
     assert offers == [row]
     assert not row.watch_btn.isChecked()      # watch stopped, no retry loop
-    assert not row._retry_timer.isActive()
+    assert not row.engine._retry_timer.isActive()
 
 
 def test_wipe_abort_on_manual_sync_offers_recovery_without_watch_changes(row, monkeypatch):
     import unisonmaster.profile_row as pr
     offers = []
     monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r: offers.append(r))
-    row._last_watch = False
-    row._output_tail = "has been completely emptied"
-    row.process = QProcess(row)
-    row._on_finished(3, None)
+    row.engine._last_watch = False
+    row.engine._output_tail = "has been completely emptied"
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(3, None)
     assert offers == [row]
-    assert not row._retry_timer.isActive()
+    assert not row.engine._retry_timer.isActive()
 
 
 def test_state_label_idle_by_default(row):
@@ -466,20 +466,20 @@ def test_state_label_shows_retry_delay(row):
 def test_state_label_watching_reflects_poll_fallback(row):
     row._set_status("watching")
     assert row.state_label.text() == "Watching (instant)"
-    row._poll_fallback = True
+    row.engine._poll_fallback = True
     row._set_status("watching")
     assert row.state_label.text() == "Watching (polling every 30 s)"
 
 
 def test_state_label_running_percent_updates(row):
     row._set_status("connect")
-    row._report_progress(45, "0/1 (1 MiB of 2 MiB) 2.4 MiB/s 00:13:30 ETA")
+    row.engine._report_progress(45, "0/1 (1 MiB of 2 MiB) 2.4 MiB/s 00:13:30 ETA")
     assert row.state_label.text() == "Syncing 45%"
 
 
 def test_round_ended_records_last_sync(row):
     assert "last_sync" not in row.profile
-    row._round_ended()
+    row.engine._round_ended()
     assert row.profile["last_sync"] > 0
     row._set_status("idle")
     assert row.state_label.text().startswith("Idle · synced ")
@@ -490,21 +490,21 @@ def test_activity_hidden_by_default(row):
 
 
 def test_spinner_line_shows_checking_activity(row):
-    row._handle_line("\\ GammaSegmenter/RawSets/1909.jpg")
+    row.engine._handle_line("\\ GammaSegmenter/RawSets/1909.jpg")
     assert not row.activity_label.isHidden()
     assert row.activity_label.full_text() == "Checking GammaSegmenter/RawSets/1909.jpg"
 
 
 def test_end_line_and_progress_combine_into_activity(row):
-    row._handle_line("[END] Copying img_1909.jpg")
-    row._handle_line("  45% 0/1 (1 MiB of 2 MiB) 2.4 MiB/s 00:13:30 ETA")
+    row.engine._handle_line("[END] Copying img_1909.jpg")
+    row.engine._handle_line("  45% 0/1 (1 MiB of 2 MiB) 2.4 MiB/s 00:13:30 ETA")
     assert (row.activity_label.full_text()
             == "Copying img_1909.jpg · 2.4 MiB/s · ETA 00:13:30")
 
 
 def test_clear_progress_hides_activity(row):
-    row._handle_line("[END] Copying img_1909.jpg")
-    row._clear_progress()
+    row.engine._handle_line("[END] Copying img_1909.jpg")
+    row.engine._clear_progress()
     assert row.activity_label.isHidden()
 
 
@@ -525,7 +525,7 @@ def counting_row(qapp):
     main = CountingStubMain()
     r = ProfileRow(main, dict(PROFILE))
     yield r
-    r._retry_timer.stop()
+    r.engine._retry_timer.stop()
     r.deleteLater()
 
 
@@ -533,36 +533,36 @@ def test_round_ended_persists_first_round_then_throttles(counting_row, monkeypat
     t = [1_000.0]
     monkeypatch.setattr(time, "time", lambda: t[0])
 
-    counting_row._round_ended()
+    counting_row.engine._round_ended()
     assert counting_row.main.persist_count == 1
-    assert counting_row._last_sync_saved == 1_000.0
+    assert counting_row.engine._last_sync_saved == 1_000.0
 
     # 30 s later (typical polling-watch round): still within the 60 s window
     t[0] = 1_030.0
-    counting_row._round_ended()
+    counting_row.engine._round_ended()
     assert counting_row.main.persist_count == 1
     assert counting_row.profile["last_sync"] == 1_030.0  # displayed value still fresh
 
     # another 30 s later: now 60 s past the last *persisted* value
     t[0] = 1_060.0
-    counting_row._round_ended()
+    counting_row.engine._round_ended()
     assert counting_row.main.persist_count == 2
-    assert counting_row._last_sync_saved == 1_060.0
+    assert counting_row.engine._last_sync_saved == 1_060.0
 
 
 def test_cleanup_flushes_unpersisted_last_sync(counting_row):
     counting_row.profile["last_sync"] = time.time()
-    counting_row._last_sync_saved = 0.0
-    counting_row._cleanup(failed=False)
+    counting_row.engine._last_sync_saved = 0.0
+    counting_row.engine._cleanup(failed=False)
     assert counting_row.main.persist_count == 1
-    assert counting_row._last_sync_saved == counting_row.profile["last_sync"]
+    assert counting_row.engine._last_sync_saved == counting_row.profile["last_sync"]
 
 
 def test_cleanup_does_not_persist_when_already_flushed(counting_row):
     now = time.time()
     counting_row.profile["last_sync"] = now
-    counting_row._last_sync_saved = now
-    counting_row._cleanup(failed=False)
+    counting_row.engine._last_sync_saved = now
+    counting_row.engine._cleanup(failed=False)
     assert counting_row.main.persist_count == 0
 
 
@@ -628,8 +628,8 @@ def test_edit_profile_without_prior_last_sync_stays_absent(row):
 
 def test_stop_watch_during_retry_resets_status_to_idle(row):
     _fail_watch_process(row)
-    assert row._retry_timer.isActive()
+    assert row.engine._retry_timer.isActive()
     row.stop_watch()
-    assert not row._retry_timer.isActive()
+    assert not row.engine._retry_timer.isActive()
     assert row.state_label.text().startswith("Idle")
     assert row.status.toolTip() == "Idle"
