@@ -9,6 +9,10 @@ SETTINGS_FILE = CONFIG_DIR / "settings.json"
 CHECK_SVG = CONFIG_DIR / "check.svg"
 APP_ICON_SVG = CONFIG_DIR / "app-icon.svg"
 
+# watch polling cadence used when unison-fsmonitor is unavailable: the
+# -repeat interval and the label text derive from this one value
+POLL_INTERVAL_SEC = 30
+
 # global transfer settings, applied to every pair on the next unison start
 DEFAULT_SETTINGS = {
     "ssh_compression": False,       # -o Compression=yes (slow links only)

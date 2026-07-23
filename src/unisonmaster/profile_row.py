@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout,
 )
 
+from .config import POLL_INTERVAL_SEC
 from .conflicts import ConflictsDialog
 from .deletion_guard import (
     DeletionsDialog, deletion_direction, is_replica_wipe, offer_wipe_recovery,
@@ -320,7 +321,7 @@ class ProfileRow(QFrame):
                 + deletion_guard_args(self.profile)
                 + common_args(self.profile))
         if watch:
-            args += ["-repeat", "30" if self._poll_fallback else "watch"]
+            args += ["-repeat", str(POLL_INTERVAL_SEC) if self._poll_fallback else "watch"]
         return args
 
     def _start_unison(self, watch: bool):

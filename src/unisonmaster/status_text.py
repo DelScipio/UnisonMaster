@@ -3,6 +3,8 @@
 import re
 from datetime import datetime
 
+from .config import POLL_INTERVAL_SEC
+
 # transfer detail, e.g. "0/1 (139 MiB of 2.38 GiB) 2.4 MiB/s 00:13:30 ETA"
 _SPEED_RE = re.compile(r"([\d.]+\s\S+/s)")
 _ETA_RE = re.compile(r"(\S+)\s+ETA\s*$")
@@ -21,6 +23,7 @@ def state_label(
     *,
     pct: int | None = None,
     poll: bool = False,
+    poll_secs: int = POLL_INTERVAL_SEC,
     retry_secs: int | None = None,
     last_sync: float | None = None,
     now: datetime | None = None,
@@ -34,7 +37,7 @@ def state_label(
     if state == "running":
         return f"Syncing {pct}%" if pct is not None else "Syncing…"
     if state == "watching":
-        return "Watching (polling every 30 s)" if poll else "Watching (instant)"
+        return f"Watching (polling every {poll_secs} s)" if poll else "Watching (instant)"
     if state == "retry":
         return f"Reconnecting in {retry_secs} s" if retry_secs else "Reconnecting…"
     if state == "error":
