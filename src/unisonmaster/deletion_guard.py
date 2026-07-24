@@ -52,8 +52,15 @@ def _base_args(profile: dict) -> list[str]:
 
 
 def apply_deletion_args(profile: dict, rels: list[str]) -> list[str]:
-    """Propagate held deletions: rerun without -nodeletion, limited to rels."""
-    args = _base_args(profile)
+    """Propagate held deletions: rerun without -nodeletion, limited to rels.
+
+    -confirmbigdel=false so applying a held deletion of a whole directory
+    subtree isn't blocked by unison's big-delete safety (which aborts with
+    exit 3, "Unison may delete everything below these paths"). The user has
+    already reviewed the held items in the dialog and explicitly chose to
+    apply the deletion, and the run is -path-scoped to exactly those rels.
+    """
+    args = _base_args(profile) + ["-confirmbigdel=false"]
     for rel in rels:
         args += ["-path", rel]
     return args

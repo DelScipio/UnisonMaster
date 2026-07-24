@@ -69,6 +69,15 @@ def test_apply_deletion_args_has_paths_and_no_nodeletion(settings):
     assert "f1.txt" in args and "sub/dir1" in args
 
 
+def test_apply_deletion_args_disables_confirmbigdel(settings):
+    # applying a held whole-directory deletion must not abort on unison's
+    # big-delete safety (exit 3): the user already reviewed the held items
+    # and explicitly chose to propagate the deletion
+    args = dg.apply_deletion_args(PROFILE, ["DataSetGenerator/state"])
+    assert "-confirmbigdel=false" in args
+    assert "-nodeletion" not in args
+
+
 def test_restore_args_forces_the_surviving_side(settings):
     # deleted on remote -> the local copy survives -> force local
     args = dg.restore_args(PROFILE, "remote", ["f1.txt"])
