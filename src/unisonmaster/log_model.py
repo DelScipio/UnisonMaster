@@ -9,6 +9,7 @@ painted a file named error.log red. Levels here come from recognising what
 the line actually is.
 """
 
+import os
 import re
 from dataclasses import dataclass
 
@@ -127,3 +128,39 @@ def classify(line: str, *, elapsed: float | None = None) -> tuple[str, str] | No
         return ("warn", s)
 
     return ("info", s)
+
+
+def short_path(path: str) -> str:
+    """Render a path under $HOME as ~/…, leave anything else alone.
+
+    Public because the card's path label shortens the same way — one rule,
+    one place.
+    """
+    home = os.path.expanduser("~")
+    if home and (path == home or path.startswith(home + "/")):
+        return "~" + path[len(home):]
+    return path
+
+
+def command_summary(
+    profile: dict,
+    *,
+    watch: bool = False,
+    guard: bool = False,
+    ignores: int | None = None,
+) -> str:
+    """The one-line stand-in for the ~600-character unison command line.
+
+    The full argv is still reachable from the card's ⋯ menu; this is what
+    goes in the log, where the real thing was unreadable.
+    """
+    count = len(profile.get("ignores", [])) if ignores is None else ignores
+    out = (f"$ unison {short_path(profile['local'])} ⇄ "
+           f"{profile['host']} {profile['remote']}")
+    if watch:
+        out += " · watch"
+    if guard:
+        out += " · deletion guard on"
+    if count:
+        out += f" · {count} ignore{'' if count == 1 else 's'}"
+    return out

@@ -2,7 +2,7 @@
 
 import pytest
 
-from unisonmaster.log_model import LEVEL_RANK, LogEvent, classify
+from unisonmaster.log_model import LEVEL_RANK, LogEvent, classify, command_summary
 
 
 # ---------- dropped chrome ----------
@@ -146,3 +146,60 @@ def test_log_event_is_frozen():
     event = LogEvent(when=1.0, pair="Docs", level="ok", message="✓ Synced")
     with pytest.raises(Exception):
         event.message = "changed"
+
+
+# ---------- command summary ----------
+
+SUMMARY_PROFILE = {
+    "name": "Gamma",
+    "local": "/home/x/proj/gamma",
+    "user": "dev",
+    "host": "johnwick",
+    "port": 2222,
+    "remote": "/srv/gamma",
+    "ignores": [],
+}
+
+
+def test_summary_shortens_both_roots(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    assert command_summary(SUMMARY_PROFILE) == "$ unison ~/proj/gamma ⇄ johnwick /srv/gamma"
+
+
+def test_summary_keeps_paths_outside_home_absolute(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    profile = {**SUMMARY_PROFILE, "local": "/mnt/data/gamma"}
+    assert "/mnt/data/gamma" in command_summary(profile)
+    assert "~" not in command_summary(profile)
+
+
+def test_summary_counts_ignores(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    profile = {**SUMMARY_PROFILE, "ignores": ["Name .git", "Name node_modules"]}
+    assert command_summary(profile).endswith("· 2 ignores")
+
+
+def test_summary_singular_ignore(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    profile = {**SUMMARY_PROFILE, "ignores": ["Name .git"]}
+    assert command_summary(profile).endswith("· 1 ignore")
+
+
+def test_summary_notes_watch_and_guard(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    out = command_summary(SUMMARY_PROFILE, watch=True, guard=True)
+    assert "· watch" in out
+    assert "· deletion guard on" in out
+
+
+def test_summary_omits_guard_when_off(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    assert "deletion guard" not in command_summary(SUMMARY_PROFILE, guard=False)
+
+
+def test_summary_is_one_line_and_short(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    profile = {**SUMMARY_PROFILE, "ignores": ["Name .git"] * 30}
+    out = command_summary(profile, watch=True, guard=True)
+    assert "\n" not in out
+    assert len(out) < 120
