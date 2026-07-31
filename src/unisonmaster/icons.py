@@ -95,18 +95,23 @@ _CACHE: dict[tuple[str, str], QIcon] = {}
 
 
 def icon_path(name: str, color: str = NEUTRAL) -> str:
-    """Path to the SVG for this name/colour, writing it on first request."""
+    """Path to the SVG for this name/colour, (re)writing it whenever the
+    on-disk file doesn't match what the source would produce. This repairs a
+    truncated or corrupt file left behind by a killed process or full disk,
+    the same way config.ensure_assets() never trusts a stale asset."""
+    color = "#" + color.lower().lstrip("#")
     source = ICONS[name]
     ICON_DIR.mkdir(parents=True, exist_ok=True)
     path = ICON_DIR / f"{name}-{color.lstrip('#')}.svg"
-    if not path.exists():
-        path.write_text(source.replace("@C@", color))
+    expected = source.replace("@C@", color)
+    if not path.exists() or path.read_text() != expected:
+        path.write_text(expected)
     return path.as_posix()
 
 
 def icon(name: str, color: str = NEUTRAL) -> QIcon:
     """A QIcon for this name/colour, cached for the life of the process."""
-    key = (name, color)
+    key = (name, "#" + color.lower().lstrip("#"))
     if key not in _CACHE:
         _CACHE[key] = QIcon(icon_path(name, color))
     return _CACHE[key]

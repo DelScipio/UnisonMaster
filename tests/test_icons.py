@@ -1,5 +1,7 @@
 """Generated SVG icon set."""
 
+import xml.etree.ElementTree as ET
+
 import pytest
 
 from unisonmaster import icons
@@ -22,6 +24,15 @@ def test_every_icon_source_is_an_svg():
     for name, source in icons.ICONS.items():
         assert source.startswith("<svg"), f"{name} is not an svg"
         assert source.rstrip().endswith("</svg>"), f"{name} is unterminated"
+
+
+def test_every_icon_source_is_well_formed_xml():
+    for name, source in icons.ICONS.items():
+        rendered = source.replace("@C@", icons.NEUTRAL)
+        try:
+            ET.fromstring(rendered)
+        except ET.ParseError as e:
+            pytest.fail(f"{name} is not well-formed XML: {e}")
 
 
 def test_every_state_has_an_icon_and_a_colour():
@@ -54,6 +65,22 @@ def test_icon_path_creates_a_colour_variant_on_demand(icon_dir):
     path = icons.icon_path("watch", "#2f9e44")
     assert path.endswith("watch-2f9e44.svg")
     assert "#2f9e44" in open(path).read()
+
+
+def test_icon_path_repairs_a_corrupt_file(icon_dir):
+    path = icons.icon_path("watch", "#2f9e44")
+    with open(path, "w") as f:
+        f.write("not an svg at all")
+    icons.icon_path("watch", "#2f9e44")
+    assert "#2f9e44" in open(path).read()
+    assert "not an svg" not in open(path).read()
+
+
+def test_icon_path_normalises_hash_and_case_to_one_file(icon_dir):
+    p1 = icons.icon_path("sync", "#FF0000")
+    p2 = icons.icon_path("sync", "ff0000")
+    assert p1 == p2
+    assert icons.icon("sync", "#FF0000") is icons.icon("sync", "ff0000")
 
 
 def test_icon_is_cached_per_name_and_colour(qapp, icon_dir):
