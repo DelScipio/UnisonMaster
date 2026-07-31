@@ -12,9 +12,14 @@ from unisonmaster.unison_cmd import build_argv
 class StubMain:
     def __init__(self):
         self.lines: list[str] = []
+        self.events: list[tuple[str, str, str]] = []
 
     def log(self, text, raw=False):
         self.lines.append(text)
+
+    def log_event(self, pair, level, message):
+        self.events.append((pair, level, message))
+        self.lines.append(message)
 
     def report_progress(self, row, pct, detail):
         pass
@@ -97,7 +102,7 @@ def test_retry_state_is_visible_not_green(row):
 
 def test_connected_line_is_logged(row):
     row.engine._handle_line("Connected [//abc//ws/Test -> //fedora//home/x/Test]")
-    assert any("Connected [" in line for line in row.main.lines)
+    assert any("Connected to abc" in line for line in row.main.lines)
 
 
 def test_steady_watch_sets_watching_status(row):
@@ -148,7 +153,7 @@ def test_nothing_to_do_is_quiet_in_watch_mode_but_sets_watching(row):
 def test_nothing_to_do_is_logged_for_manual_sync(row):
     row.engine._last_watch = False
     row.engine._handle_line("Nothing to do: replicas have not changed since last sync.")
-    assert any("Nothing to do" in line for line in row.main.lines)
+    assert any("Already up to date" in line for line in row.main.lines)
 
 
 # ---------- backoff & fsmonitor fallback ----------
@@ -672,3 +677,38 @@ def test_stop_watch_during_retry_resets_status_to_idle(row):
     assert not row.engine._retry_timer.isActive()
     assert row.state_label.text().startswith("Idle")
     assert row.status.toolTip() == "Idle"
+
+
+# ---------- classified log events ----------
+
+
+def test_file_action_is_translated_into_an_event(row):
+    row.engine._handle_line("[END] copying photos/a.jpg")
+    assert row.main.events[-1] == ("Test", "ok", "↑ Copied photos/a.jpg")
+
+
+def test_held_deletion_is_logged_as_a_warning(row):
+    row.engine._handle_line(
+        "skipped: oldset/x.txt (would delete a file with nodeletion set)")
+    assert row.main.events[-1] == (
+        "Test", "warn", "⚠ Held back deletion of oldset/x.txt")
+
+
+def test_bgn_lines_produce_no_event(row):
+    before = len(row.main.events)
+    row.engine._handle_line("[BGN] copying photos/a.jpg")
+    assert len(row.main.events) == before
+
+
+def test_unknown_line_is_passed_through_verbatim(row):
+    row.engine._handle_line("some future unison message")
+    assert row.main.events[-1] == ("Test", "info", "some future unison message")
+
+
+def test_start_logs_the_short_command_summary(row, monkeypatch, tmp_path):
+    monkeypatch.setattr(row.engine, "_start_process", lambda proc, args: None)
+    row.engine._start_unison(watch=False)
+    summary = [m for _p, _l, m in row.main.events if m.startswith("$ unison")]
+    assert summary, "no command summary logged"
+    assert len(summary[-1]) < 120
+    assert "-sshargs" not in summary[-1]

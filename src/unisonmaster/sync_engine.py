@@ -29,10 +29,11 @@ import time
 
 from PySide6.QtCore import QObject, QProcess, QTimer
 
-from .config import POLL_INTERVAL_SEC
+from .config import POLL_INTERVAL_SEC, load_settings
 from .deletion_guard import (
     deletion_direction, is_replica_wipe, skipped_deletion_path,
 )
+from .log_model import classify, command_summary
 from .status_text import transfer_activity
 from .unison_cmd import (
     build_argv, cleanup_wrapper, prepare_unison_process,
@@ -96,9 +97,14 @@ class SyncEngine(QObject):
 
     # ---------- unison ----------
 
+    def _start_process(self, proc: QProcess, args: list[str]):
+        """Isolated so tests can drive _start_unison without spawning unison."""
+        proc.start("unison", args)
+
     def _start_unison(self, watch: bool):
         if self.process:
-            self.main.log(f"[{self.view.display_name()}] a process is already running.")
+            self.main.log_event(
+                self.view.display_name(), "warn", "A process is already running.")
             self.view.set_watch_on(watch)
             return
 
@@ -122,8 +128,12 @@ class SyncEngine(QObject):
         self.view._set_status("connect")
         self.view.set_sync_enabled(False)
         self._retry_timer.stop()  # this start supersedes any pending retry
-        self.main.log(f"$ unison {' '.join(args)}")
-        proc.start("unison", args)
+        self.main.log_event(self.view.display_name(), "info", command_summary(
+            self.profile,
+            watch=watch,
+            guard=load_settings()["deletion_guard"],
+        ))
+        self._start_process(proc, args)
 
     def _on_output(self, proc: QProcess):
         text = bytes(proc.readAllStandardOutput()).decode(errors="replace")
@@ -152,7 +162,7 @@ class SyncEngine(QObject):
             return
         if "Connected [" in s:
             self.view._set_status("running")  # connection is up, scanning/syncing
-            self.main.log(line, raw=True)
+            self._emit(line)
             return
         if any(k in s for k in _NOISE_SNIPPETS):
             # unison prints the 'skipped:' deletion-guard lines AFTER the
@@ -173,7 +183,7 @@ class SyncEngine(QObject):
             if self._last_watch and self.process:
                 self.view._set_status("watching")
                 return  # idle poll round, don't repeat this every 30 s
-            self.main.log(line, raw=True)
+            self._emit(line)
             return
         if "Synchronization complete" in s:
             self._clear_progress()
@@ -182,7 +192,15 @@ class SyncEngine(QObject):
         if s.startswith("[END] "):
             self._activity_file = s.removeprefix("[END] ")
             self.view._set_activity(self._activity_file)
-        self.main.log(line, raw=True)
+        self._emit(line)
+
+    def _emit(self, line: str):
+        """Classify one raw unison line and hand it to the log."""
+        result = classify(line, elapsed=time.monotonic() - self._start_time)
+        if result is None:
+            return
+        level, message = result
+        self.main.log_event(self.view.display_name(), level, message)
 
     # ---------- deletion guard ----------
 
@@ -265,7 +283,9 @@ class SyncEngine(QObject):
 
     def _on_error(self, error: QProcess.ProcessError):
         if error == QProcess.ProcessError.FailedToStart:
-            self.main.log("ERROR: could not run 'unison'. Is it installed?")
+            self.main.log_event(
+                self.view.display_name(), "error",
+                "✕ Could not run 'unison' — is it installed?")
             self._cleanup(failed=True)
             self.view.set_watch_on(False)
 
@@ -273,7 +293,9 @@ class SyncEngine(QObject):
         if self._line_buf:
             self._handle_line(self._line_buf)
             self._line_buf = ""
-        self.main.log(f"[{self.view.display_name()}] unison exited (code {code}).")
+        if code not in (0, 1):
+            self.main.log_event(
+                self.view.display_name(), "error", f"✕ unison exited (code {code})")
         tail = self._output_tail
         was_watch = self._last_watch
         # the process exit is itself a round boundary (the only one for a
@@ -320,11 +342,10 @@ class SyncEngine(QObject):
         # daemon mode: the watch must stay alive while the button is on
         if "No file monitoring helper program found" in tail and not self._poll_fallback:
             self._poll_fallback = True
-            self.main.log(
-                "WARNING: 'unison-fsmonitor' is missing (on the server or locally), so instant "
-                "watch mode is unavailable. Falling back to polling every "
-                f"{POLL_INTERVAL_SEC} s. For instant watching, install unison "
-                "(with unison-fsmonitor) on both sides."
+            self.main.log_event(
+                self.view.display_name(), "warn",
+                "⚠ 'unison-fsmonitor' is missing on one side — falling back to "
+                f"polling every {POLL_INTERVAL_SEC} s",
             )
             self._start_unison(watch=True)
             return
@@ -332,7 +353,8 @@ class SyncEngine(QObject):
         ran = time.monotonic() - self._start_time
         delay = 5 if ran > 120 else self._restart_delay
         self._restart_delay = 5 if ran > 120 else min(self._restart_delay * 2, 60)
-        self.main.log(f"[{self.view.display_name()}] watch interrupted; retrying in {delay} s…")
+        self.main.log_event(
+            self.view.display_name(), "warn", f"↻ Watch interrupted, retrying in {delay} s")
         self._retry_secs = delay
         self.view._set_status("retry")
         self._retry_timer.start(delay * 1000)
