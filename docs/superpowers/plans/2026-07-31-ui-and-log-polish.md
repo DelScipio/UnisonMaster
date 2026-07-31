@@ -522,7 +522,7 @@ def classify(line: str, *, elapsed: float | None = None) -> tuple[str, str] | No
 
     low = s.lower()
     if any(snippet in low for snippet in _ERROR_SNIPPETS):
-        return ("error", f"✕ {s}" if not s.startswith("✕") else s)
+        return ("error", f"✕ {s}")
     if any(snippet in low for snippet in _WARN_SNIPPETS):
         return ("warn", s)
 
