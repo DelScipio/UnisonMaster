@@ -1,0 +1,72 @@
+"""Generated SVG icon set."""
+
+import pytest
+
+from unisonmaster import icons
+
+
+@pytest.fixture(autouse=True)
+def icon_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(icons, "ICON_DIR", tmp_path / "icons")
+    icons._CACHE.clear()
+    yield tmp_path / "icons"
+    icons._CACHE.clear()
+
+
+def test_every_icon_source_carries_the_colour_placeholder():
+    for name, source in icons.ICONS.items():
+        assert "@C@" in source, f"{name} has no @C@ placeholder"
+
+
+def test_every_icon_source_is_an_svg():
+    for name, source in icons.ICONS.items():
+        assert source.startswith("<svg"), f"{name} is not an svg"
+        assert source.rstrip().endswith("</svg>"), f"{name} is unterminated"
+
+
+def test_every_state_has_an_icon_and_a_colour():
+    for state in ("idle", "connect", "running", "watching", "retry", "error"):
+        assert state in icons.STATE_ICONS
+        assert state in icons.STATE_COLORS
+        assert icons.STATE_ICONS[state] in icons.ICONS
+
+
+def test_all_card_action_icons_exist():
+    for name in ("sync", "watch", "filter", "merge", "edit", "trash",
+                 "folder", "server", "swap", "more"):
+        assert name in icons.ICONS
+
+
+def test_ensure_icons_writes_every_file(icon_dir):
+    icons.ensure_icons()
+    for name in icons.ICONS:
+        assert (icon_dir / f"{name}-{icons.NEUTRAL.lstrip('#')}.svg").exists()
+
+
+def test_written_svg_has_the_colour_substituted(icon_dir):
+    icons.ensure_icons()
+    text = (icon_dir / f"sync-{icons.NEUTRAL.lstrip('#')}.svg").read_text()
+    assert "@C@" not in text
+    assert icons.NEUTRAL in text
+
+
+def test_icon_path_creates_a_colour_variant_on_demand(icon_dir):
+    path = icons.icon_path("watch", "#2f9e44")
+    assert path.endswith("watch-2f9e44.svg")
+    assert "#2f9e44" in open(path).read()
+
+
+def test_icon_is_cached_per_name_and_colour(qapp, icon_dir):
+    first = icons.icon("sync")
+    second = icons.icon("sync")
+    assert first is second
+    assert icons.icon("sync", "#ff0000") is not first
+
+
+def test_icon_returns_a_usable_qicon(qapp, icon_dir):
+    assert not icons.icon("sync").isNull()
+
+
+def test_unknown_icon_name_raises(qapp, icon_dir):
+    with pytest.raises(KeyError):
+        icons.icon("no-such-icon")

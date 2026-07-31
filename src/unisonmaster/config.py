@@ -8,6 +8,7 @@ CONFIG_FILE = CONFIG_DIR / "profiles.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 CHECK_SVG = CONFIG_DIR / "check.svg"
 APP_ICON_SVG = CONFIG_DIR / "app-icon.svg"
+ICON_DIR = CONFIG_DIR / "icons"
 
 # watch polling cadence used when unison-fsmonitor is unavailable: the
 # -repeat interval and the label text derive from this one value
