@@ -5,7 +5,7 @@ import time
 import pytest
 
 from unisonmaster.log_model import LogEvent
-from unisonmaster.log_panel import MAX_EVENTS, LogPanel
+from unisonmaster.log_panel import _COMMAND_COLOR, _LEVEL_COLORS, MAX_EVENTS, LogPanel
 
 
 @pytest.fixture
@@ -211,3 +211,46 @@ def test_pair_colour_is_stable_across_instances(panel, qapp):
 def test_different_pairs_usually_get_different_colours(panel):
     colors = {panel._pair_color(n) for n in ("Gamma", "Docs", "Photos")}
     assert len(colors) >= 2
+
+
+# ---------- colour mapping ----------
+
+# Asserted against _render()'s returned markup directly rather than
+# view.toHtml(): _render() is the unit that actually decides colours, and
+# toHtml() round-trips the string through Qt's rich-text engine, which is
+# free to reformat colours or rewrite the span/style scaffolding. Reading
+# _render()'s return value keeps these tests pinned to the code this module
+# owns instead of to Qt's serialisation quirks.
+
+
+def _render_for(panel, pair, level, message):
+    event = LogEvent(when=time.time(), pair=pair, level=level, message=message)
+    return panel._render(event)
+
+
+def test_level_colours_are_all_distinct():
+    assert len(set(_LEVEL_COLORS.values())) == len(_LEVEL_COLORS)
+
+
+@pytest.mark.parametrize("level", ["info", "ok", "warn", "error"])
+def test_each_level_renders_its_own_colour(panel, level):
+    html = _render_for(panel, "Docs", level, "a plain message")
+    assert f'color:{_LEVEL_COLORS[level]};' in html
+
+
+def test_command_message_overrides_level_colour(panel):
+    # pick a level whose colour differs from the command colour, so the
+    # override is actually exercised rather than accidentally matching
+    level = "error"
+    assert _LEVEL_COLORS[level] != _COMMAND_COLOR
+    html = _render_for(panel, "Docs", level, "$ unison Docs")
+    assert f'color:{_COMMAND_COLOR};' in html
+    assert f'color:{_LEVEL_COLORS[level]};' not in html
+
+
+def test_pair_name_renders_in_pair_colour_not_level_colour(panel):
+    level = "error"
+    pair_color = panel._pair_color("Docs")
+    assert pair_color != _LEVEL_COLORS[level]
+    html = _render_for(panel, "Docs", level, "boom")
+    assert f'<span style="color:{pair_color};">Docs</span>' in html
