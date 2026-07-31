@@ -23,3 +23,6 @@ Thumbs.db
 
 # Claude Code
 .claude/
+
+# Superpowers brainstorm scratch
+.superpowers/
