@@ -220,6 +220,46 @@ def test_poll_fallback_switches_repeat_flag(row, monkeypatch, tmp_path):
     assert "-repeat" not in build_argv(row.profile, watch=False)
 
 
+def test_start_unison_forwards_engine_poll_fallback_to_build_argv(row, monkeypatch, tmp_path):
+    """_start_unison must pass its own live self._poll_fallback through to
+    build_argv - not a hardcoded literal - so a host without a remote
+    fsmonitor actually gets the polling -repeat interval once the engine
+    flips into fallback. A typo on that pass-through (wrong attribute, or
+    dropping the kwarg) would otherwise ship with nothing catching it."""
+    import unisonmaster.sync_engine as se
+    import unisonmaster.unison_cmd as uc
+    from unisonmaster.config import DEFAULT_SETTINGS
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(uc, "load_settings", lambda: dict(DEFAULT_SETTINGS))
+    # never actually spawn a process
+    monkeypatch.setattr(QProcess, "start", lambda self, *a, **k: None)
+
+    real_build_argv = se.build_argv
+    calls = []  # (poll_fallback kwarg seen, argv build_argv returned)
+
+    def spy(profile, *, watch=False, poll_fallback=False):
+        result = real_build_argv(profile, watch=watch, poll_fallback=poll_fallback)
+        calls.append((poll_fallback, result))
+        return result
+
+    monkeypatch.setattr(se, "build_argv", spy)
+
+    row.engine._poll_fallback = False
+    row.engine._start_unison(watch=True)
+    uc.cleanup_wrapper(row.engine._askpass_file)
+    row.engine.process = None  # let a second start through
+
+    row.engine._poll_fallback = True
+    row.engine._start_unison(watch=True)
+    uc.cleanup_wrapper(row.engine._askpass_file)
+    row.engine.process = None
+
+    assert [pf for pf, _ in calls] == [False, True]
+    assert calls[0][1][-2:] == ["-repeat", "watch"]
+    assert calls[1][1][-2:] == ["-repeat", "30"]
+
+
 # ---------- deletion guard ----------
 
 SKIPPED = "  skipped: {} (would delete a file with nodeletion or nodeletionpartial set)"
