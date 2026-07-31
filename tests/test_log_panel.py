@@ -167,6 +167,39 @@ def test_buffer_is_capped(panel):
         add(panel, "Docs", "ok", f"line {i}")
     assert len(panel._events) == MAX_EVENTS
     assert "line 0" not in panel.view.toPlainText()
+    assert "line 5049" in panel.view.toPlainText()
+
+
+# ---------- HTML escaping ----------
+
+# _render() runs event.pair and event.message through html.escape() before
+# handing the string to QPlainTextEdit.appendHtml(). Every test above reads
+# back via toPlainText(), which round-trips through Qt's rich-text parser:
+# escaped input comes back as the original literal characters, while
+# unescaped input would be interpreted as markup (tags consumed, entities
+# resolved) and would come back altered or missing. That makes toPlainText()
+# a genuine oracle here, not just a convenience: if escape() were dropped,
+# these assertions would fail rather than silently pass.
+
+
+def test_message_with_angle_brackets_and_ampersand_survives(panel):
+    add(panel, "Docs", "ok", "syncing a<b>&c.txt")
+    assert "syncing a<b>&c.txt" in panel.view.toPlainText()
+
+
+def test_tag_like_message_is_displayed_literally(panel):
+    add(panel, "Docs", "ok", "<b>bold</b>")
+    assert "<b>bold</b>" in panel.view.toPlainText()
+
+
+def test_script_like_message_is_displayed_literally(panel):
+    add(panel, "Docs", "ok", "<script>alert(1)</script>")
+    assert "<script>alert(1)</script>" in panel.view.toPlainText()
+
+
+def test_pair_name_with_special_chars_survives(panel):
+    add(panel, "A&B<C>", "ok", "something")
+    assert "A&B<C>" in panel.view.toPlainText()
 
 
 def test_pair_colour_is_stable_across_instances(panel, qapp):
