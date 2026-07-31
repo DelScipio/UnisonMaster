@@ -6,6 +6,7 @@ import pytest
 from PySide6.QtCore import QProcess
 
 from unisonmaster.profile_row import ProfileRow
+from unisonmaster.unison_cmd import build_argv
 
 
 class StubMain:
@@ -214,11 +215,9 @@ def test_poll_fallback_switches_repeat_flag(row, monkeypatch, tmp_path):
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(uc, "load_settings", lambda: dict(DEFAULT_SETTINGS))
-    row.engine._poll_fallback = False
-    assert row.engine._unison_args(watch=True)[-2:] == ["-repeat", "watch"]
-    row.engine._poll_fallback = True
-    assert row.engine._unison_args(watch=True)[-2:] == ["-repeat", "30"]
-    assert "-repeat" not in row.engine._unison_args(watch=False)
+    assert build_argv(row.profile, watch=True)[-2:] == ["-repeat", "watch"]
+    assert build_argv(row.profile, watch=True, poll_fallback=True)[-2:] == ["-repeat", "30"]
+    assert "-repeat" not in build_argv(row.profile, watch=False)
 
 
 # ---------- deletion guard ----------
@@ -240,7 +239,7 @@ def _guard_settings(monkeypatch, tmp_path, on=True):
 
 def test_unison_args_include_nodeletion_on_both_roots(row, monkeypatch, tmp_path):
     _guard_settings(monkeypatch, tmp_path)
-    args = row.engine._unison_args(watch=False)
+    args = build_argv(row.profile, watch=False)
     idx = [i for i, a in enumerate(args) if a == "-nodeletion"]
     assert [args[i + 1] for i in idx] == [
         "/tmp/does-not-matter", "ssh://dev@example:22//ws/Test"]
@@ -248,7 +247,7 @@ def test_unison_args_include_nodeletion_on_both_roots(row, monkeypatch, tmp_path
 
 def test_unison_args_without_guard_when_disabled(row, monkeypatch, tmp_path):
     _guard_settings(monkeypatch, tmp_path, on=False)
-    assert "-nodeletion" not in row.engine._unison_args(watch=False)
+    assert "-nodeletion" not in build_argv(row.profile, watch=False)
 
 
 def _feed_round(row, rels):

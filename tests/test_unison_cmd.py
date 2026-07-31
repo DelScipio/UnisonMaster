@@ -224,3 +224,62 @@ def test_sweep_stale_wrappers_removes_only_wrappers(tmp_path, monkeypatch):
 def test_sweep_stale_wrappers_never_raises_on_missing_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(uc.tempfile, "gettempdir", lambda: str(tmp_path / "missing"))
     uc.sweep_stale_wrappers()  # must not raise
+
+
+# ---------- build_argv ----------
+
+
+def _expected(profile, watch=False, poll_fallback=False):
+    """The composition build_argv replaces, spelled out longhand."""
+    args = (uc.roots(profile)
+            + ["-batch", "-auto", "-prefer", "newer"]
+            + uc.deletion_guard_args(profile)
+            + uc.common_args(profile))
+    if watch:
+        args += ["-repeat", "30" if poll_fallback else "watch"]
+    return args
+
+
+def test_build_argv_one_shot_matches_current_composition(settings):
+    assert uc.build_argv(PROFILE) == _expected(PROFILE)
+
+
+def test_build_argv_watch_uses_fsmonitor(settings):
+    args = uc.build_argv(PROFILE, watch=True)
+    assert args == _expected(PROFILE, watch=True)
+    assert args[-2:] == ["-repeat", "watch"]
+
+
+def test_build_argv_watch_poll_fallback_uses_interval(settings):
+    args = uc.build_argv(PROFILE, watch=True, poll_fallback=True)
+    assert args == _expected(PROFILE, watch=True, poll_fallback=True)
+    assert args[-2:] == ["-repeat", "30"]
+
+
+def test_build_argv_poll_fallback_ignored_without_watch(settings):
+    assert "-repeat" not in uc.build_argv(PROFILE, poll_fallback=True)
+
+
+def test_build_argv_without_deletion_guard_has_no_nodeletion(settings):
+    settings["deletion_guard"] = False
+    args = uc.build_argv(PROFILE)
+    assert "-nodeletion" not in args
+    assert args == _expected(PROFILE)
+
+
+def test_build_argv_with_deletion_guard_covers_both_roots(settings):
+    settings["deletion_guard"] = True
+    args = uc.build_argv(PROFILE)
+    positions = [i for i, a in enumerate(args) if a == "-nodeletion"]
+    assert [args[i + 1] for i in positions] == uc.roots(PROFILE)
+
+
+def test_build_argv_starts_with_the_two_roots(settings):
+    assert uc.build_argv(PROFILE)[:2] == uc.roots(PROFILE)
+
+
+def test_build_argv_carries_profile_ignores(settings):
+    profile = {**PROFILE, "ignores": ["Name .git", "Name node_modules"]}
+    args = uc.build_argv(profile)
+    assert args.count("-ignore") == 2
+    assert "Name .git" in args

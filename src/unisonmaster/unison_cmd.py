@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment
 
-from .config import CONFIG_DIR, load_settings
+from .config import CONFIG_DIR, POLL_INTERVAL_SEC, load_settings
 
 # prepended (^) to the client's default cipher list: AES-GCM is much faster
 # than the default chacha20 on CPUs with AES-NI, and old servers still
@@ -88,6 +88,26 @@ def deletion_guard_args(profile: dict) -> list[str]:
     args: list[str] = []
     for root in roots(profile):
         args += ["-nodeletion", root]
+    return args
+
+
+def build_argv(
+    profile: dict, *, watch: bool = False, poll_fallback: bool = False
+) -> list[str]:
+    """The complete argv for a sync or watch run of one pair.
+
+    The single place the sync path's flags are decided. Conflict scans and
+    deletion-guard reruns build their own differently shaped invocations from
+    roots()/common_args() instead — they are not syncs and share no ordering
+    with one, so folding them in here would mean one API shaped like none of
+    its four callers.
+    """
+    args = (roots(profile)
+            + ["-batch", "-auto", "-prefer", "newer"]
+            + deletion_guard_args(profile)
+            + common_args(profile))
+    if watch:
+        args += ["-repeat", "watch" if not poll_fallback else str(POLL_INTERVAL_SEC)]
     return args
 
 

@@ -35,7 +35,7 @@ from .deletion_guard import (
 )
 from .status_text import transfer_activity
 from .unison_cmd import (
-    cleanup_wrapper, common_args, deletion_guard_args, prepare_unison_process, roots,
+    build_argv, cleanup_wrapper, prepare_unison_process,
 )
 
 # transfer progress lines rewritten in place by unison, e.g.
@@ -96,16 +96,6 @@ class SyncEngine(QObject):
 
     # ---------- unison ----------
 
-    def _unison_args(self, watch: bool) -> list[str]:
-        # ssh://user@host:port//abs for absolute paths; single / for home-relative
-        args = (roots(self.profile)
-                + ["-batch", "-auto", "-prefer", "newer"]
-                + deletion_guard_args(self.profile)
-                + common_args(self.profile))
-        if watch:
-            args += ["-repeat", str(POLL_INTERVAL_SEC) if self._poll_fallback else "watch"]
-        return args
-
     def _start_unison(self, watch: bool):
         if self.process:
             self.main.log(f"[{self.view.display_name()}] a process is already running.")
@@ -113,7 +103,9 @@ class SyncEngine(QObject):
             return
 
         proc, wrapper, extra = prepare_unison_process(self, self.profile)
-        args = self._unison_args(watch) + extra
+        args = build_argv(
+            self.profile, watch=watch, poll_fallback=self._poll_fallback
+        ) + extra
         self._askpass_file = wrapper
 
         proc.readyReadStandardOutput.connect(lambda: self._on_output(proc))
