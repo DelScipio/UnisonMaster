@@ -1,32 +1,23 @@
 """Main window: toolbar, folder-pair list, and log console."""
 
-from collections import deque
 from datetime import datetime
-from html import escape
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 
 from .config import (
     load_profiles, load_settings, save_profiles, save_settings, skipped_profiles,
 )
 from .dialogs import ProfileDialog, SettingsDialog
+from .log_model import LogEvent
+from .log_panel import LogPanel
 from .profile_row import ProfileRow
 
 PROGRESS_CYCLE_MS = 4000  # how often the status bar rotates between active syncs
-
-# log line coloring: a keyword colors a line only as a standalone token
-# (after stripping surrounding punctuation), so path tokens like "error.log"
-# are not miscolored. Success phrases stay substring matches (multi-word).
-_ERROR_WORDS = frozenset({"error", "fatal", "failed", "refused"})
-_WARN_WORDS = frozenset({"warning", "interrupted", "skipped", "retrying"})
-_SUCCESS_SNIPPETS = ("(code 0)", "synchronization complete",
-                     "nothing to do", "removed from known_hosts")
-_TOKEN_STRIP = ":.,;!()[]"
 
 
 class MainWindow(QMainWindow):
@@ -93,35 +84,7 @@ class MainWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(rows_container)
 
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(5000)
-        # every logged line kept as (html, plaintext) so the filter can rebuild
-        # the view without re-running the syncs that produced it
-        self._log_entries: deque[tuple[str, str]] = deque(maxlen=5000)
-
-        log_title = QLabel("Log")
-        log_title.setObjectName("subtle")
-        self.log_filter = QLineEdit()
-        self.log_filter.setPlaceholderText("Filter…")
-        self.log_filter.setClearButtonEnabled(True)
-        self.log_filter.setMaximumWidth(220)
-        self.log_filter.textChanged.connect(self._apply_log_filter)
-        clear_btn = QPushButton("Clear")
-        clear_btn.setObjectName("chip")
-        clear_btn.clicked.connect(self._clear_log)
-        log_header = QHBoxLayout()
-        log_header.setContentsMargins(4, 0, 4, 0)
-        log_header.addWidget(log_title)
-        log_header.addStretch()
-        log_header.addWidget(self.log_filter)
-        log_header.addWidget(clear_btn)
-        log_panel = QWidget()
-        log_layout = QVBoxLayout(log_panel)
-        log_layout.setContentsMargins(0, 4, 0, 0)
-        log_layout.setSpacing(4)
-        log_layout.addLayout(log_header)
-        log_layout.addWidget(self.log_view)
+        self.log_panel = LogPanel()
 
         top = QWidget()
         top_layout = QVBoxLayout(top)
@@ -130,7 +93,7 @@ class MainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(top)
-        splitter.addWidget(log_panel)
+        splitter.addWidget(self.log_panel)
         splitter.setSizes([340, 180])
         self.setCentralWidget(splitter)
 
@@ -215,6 +178,7 @@ class MainWindow(QMainWindow):
         self.rows.append(row)
         row.select_box.toggled.connect(self.update_toolbar)
         self.update_toolbar()
+        self.log_panel.set_pairs([r.display_name() for r in self.rows])
 
     def remove_row(self, row: ProfileRow):
         self.report_progress(row, None, "")
@@ -224,6 +188,7 @@ class MainWindow(QMainWindow):
         self.rows_layout.removeWidget(row)
         row.deleteLater()
         self.update_toolbar()
+        self.log_panel.set_pairs([r.display_name() for r in self.rows])
 
     def selected_rows(self) -> list[ProfileRow]:
         return [r for r in self.rows if r.select_box.isChecked()]
@@ -302,53 +267,22 @@ class MainWindow(QMainWindow):
         self.global_progress.setValue(pct)
         self.global_progress.show()
 
-    @staticmethod
-    def _line_color(line: str) -> str:
-        if line.startswith("$"):
-            return "#7ec8ff"
-        words = {tok.strip(_TOKEN_STRIP).lower() for tok in line.split()}
-        if words & _ERROR_WORDS:
-            return "#ff6b6b"
-        if words & _WARN_WORDS:
-            return "#f0a24b"
-        if any(s in line.lower() for s in _SUCCESS_SNIPPETS):
-            return "#6fcf7f"
-        return "#c8d0da"
-
-    def _matches_filter(self, line: str) -> bool:
-        needle = self.log_filter.text().strip().lower()
-        return not needle or needle in line.lower()
-
-    def _scroll_log_to_end(self):
-        bar = self.log_view.verticalScrollBar()
-        bar.setValue(bar.maximum())
-
     def log(self, text: str, raw: bool = False):
-        stamp = "" if raw else (
-            f'<span style="color:#5c6570;">[{datetime.now().strftime("%H:%M:%S")}]</span> '
-        )
-        appended = False
+        """Application-level message with no pair attached.
+
+        `raw` is accepted and ignored: it used to suppress the timestamp, and
+        the panel now stamps every line. Kept so the existing call sites need
+        no change.
+        """
         for line in text.rstrip().splitlines():
-            if not line.strip():
-                continue
-            html = f'{stamp}<span style="color:{self._line_color(line)};">{escape(line)}</span>'
-            self._log_entries.append((html, line))
-            if self._matches_filter(line):
-                self.log_view.appendHtml(html)
-                appended = True
-        if appended:
-            self._scroll_log_to_end()
+            if line.strip():
+                self.log_panel.log(line)
 
-    def _apply_log_filter(self):
-        self.log_view.clear()
-        for html, line in self._log_entries:
-            if self._matches_filter(line):
-                self.log_view.appendHtml(html)
-        self._scroll_log_to_end()
-
-    def _clear_log(self):
-        self._log_entries.clear()
-        self.log_view.clear()
+    def log_event(self, pair: str, level: str, message: str):
+        """A classified line from one pair's unison process."""
+        self.log_panel.append(LogEvent(
+            when=datetime.now().timestamp(), pair=pair, level=level, message=message
+        ))
 
     def closeEvent(self, event):
         active = [r.display_name() for r in self.rows
