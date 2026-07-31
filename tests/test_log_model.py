@@ -2,7 +2,7 @@
 
 import pytest
 
-from unisonmaster.log_model import LEVEL_RANK, LogEvent, classify, command_summary
+from unisonmaster.log_model import LEVEL_RANK, LogEvent, classify, command_summary, short_path
 
 
 # ---------- dropped chrome ----------
@@ -148,6 +148,19 @@ def test_log_event_is_frozen():
         event.message = "changed"
 
 
+# ---------- short_path ----------
+
+
+def test_short_path_exact_home_becomes_tilde(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    assert short_path("/home/x") == "~"
+
+
+def test_short_path_sibling_sharing_prefix_is_left_alone(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    assert short_path("/home/xyz/f") == "/home/xyz/f"
+
+
 # ---------- command summary ----------
 
 SUMMARY_PROFILE = {
@@ -183,6 +196,18 @@ def test_summary_singular_ignore(monkeypatch):
     monkeypatch.setenv("HOME", "/home/x")
     profile = {**SUMMARY_PROFILE, "ignores": ["Name .git"]}
     assert command_summary(profile).endswith("· 1 ignore")
+
+
+def test_summary_ignores_override_replaces_profile_count(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    profile = {**SUMMARY_PROFILE, "ignores": ["Name .git", "Name node_modules"]}
+    assert command_summary(profile, ignores=5).endswith("· 5 ignores")
+
+
+def test_summary_ignores_override_zero_suppresses_segment(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/x")
+    profile = {**SUMMARY_PROFILE, "ignores": ["Name .git", "Name node_modules"]}
+    assert "ignore" not in command_summary(profile, ignores=0)
 
 
 def test_summary_notes_watch_and_guard(monkeypatch):
