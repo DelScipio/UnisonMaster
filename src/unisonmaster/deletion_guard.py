@@ -9,7 +9,6 @@ anything.  Verified with unison 2.54.0.
 """
 
 import os
-import re
 from html import escape
 
 from PySide6.QtCore import QProcess, Qt
@@ -19,14 +18,9 @@ from PySide6.QtWidgets import (
 )
 
 from .unison_cmd import cleanup_wrapper, common_args, prepare_unison_process, roots
+from .log_model import skipped_deletion_path  # re-exported: callers import it from here
 
-_SKIPPED_DELETE_RE = re.compile(r"^\s*skipped: (.+) \(would delete .*\)\s*$")
 _WIPE_SNIPPET = "has been completely emptied"
-
-
-def skipped_deletion_path(line: str) -> str | None:
-    m = _SKIPPED_DELETE_RE.match(line)
-    return m.group(1) if m else None
 
 
 def parse_skipped_deletions(text: str) -> list[str]:
