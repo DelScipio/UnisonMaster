@@ -5,10 +5,11 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QVBoxLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QPushButton, QSpinBox, QVBoxLayout,
 )
 
+from .config import DEFAULT_SETTINGS
 from .wizard import IgnoreWizardDialog
 
 
@@ -154,13 +155,26 @@ class SettingsDialog(QDialog):
         self.threshold_spin.setEnabled(self.resume_box.isChecked())
         self.deletion_guard_box.setChecked(settings.get("deletion_guard", True))
 
-        form = QFormLayout()
-        form.addRow(self.compression_box)
-        form.addRow(self.ciphers_box)
-        form.addRow("Parallel transfers:", self.threads_spin)
-        form.addRow(self.resume_box)
-        form.addRow("Large-file threshold:", self.threshold_spin)
-        form.addRow(self.deletion_guard_box)
+        primary = QFormLayout()
+        primary.addRow(self.deletion_guard_box)
+        primary.addRow(self.compression_box)
+        primary.addRow("Parallel transfers:", self.threads_spin)
+
+        advanced_form = QFormLayout()
+        advanced_form.addRow(self.ciphers_box)
+        advanced_form.addRow(self.resume_box)
+        advanced_form.addRow("Large-file threshold:", self.threshold_spin)
+
+        # checkable group box = a disclosure: collapsed unless something in
+        # it is already off its default, so a non-default never hides
+        self.advanced_box = QGroupBox("Advanced")
+        self.advanced_box.setCheckable(True)
+        self.advanced_box.setLayout(advanced_form)
+        non_default = (
+            self.ciphers_box.isChecked() != DEFAULT_SETTINGS["fast_ciphers"]
+            or self.resume_box.isChecked() != DEFAULT_SETTINGS["large_file_resume"]
+        )
+        self.advanced_box.setChecked(non_default)
 
         info = QLabel("Applies to all pairs the next time a sync or watch starts.")
         info.setObjectName("subtle")
@@ -173,7 +187,8 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
+        layout.addLayout(primary)
+        layout.addWidget(self.advanced_box)
         layout.addWidget(info)
         layout.addWidget(buttons)
 
