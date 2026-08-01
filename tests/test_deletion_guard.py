@@ -165,7 +165,7 @@ class StubMain:
     def __init__(self):
         self.lines: list[str] = []
 
-    def log(self, text, raw=False):
+    def log(self, text, raw=False, level="info"):
         self.lines.append(text)
 
 

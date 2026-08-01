@@ -1,5 +1,6 @@
 """Watch supervisor: retry scheduling, cancellation, and status feedback."""
 
+import re
 import shlex
 import time
 
@@ -15,7 +16,7 @@ class StubMain:
         self.lines: list[str] = []
         self.events: list[tuple[str, str, str]] = []
 
-    def log(self, text, raw=False):
+    def log(self, text, raw=False, level="info"):
         self.lines.append(text)
 
     def log_event(self, pair, level, message):
@@ -26,6 +27,9 @@ class StubMain:
         pass
 
     def persist(self):
+        pass
+
+    def _refresh_pairs(self):
         pass
 
 
@@ -704,6 +708,28 @@ def test_bgn_lines_produce_no_event(row):
 def test_unknown_line_is_passed_through_verbatim(row):
     row.engine._handle_line("some future unison message")
     assert row.main.events[-1] == ("Test", "info", "some future unison message")
+
+
+# ---------- per-round elapsed time in watch mode (M3) ----------
+
+
+def test_watch_round_duration_reflects_the_round_not_the_process(row):
+    """A watch that's been running for an hour must not report an hour of
+    elapsed time for a round that actually took a few seconds."""
+    row.engine._last_watch = True
+    row.engine.process = QProcess(row)
+    row.engine._start_time = time.monotonic() - 3600
+    row.engine._round_start_time = time.monotonic() - 3600
+    # boundary line: the previous (hour-old) round ends here, a new one begins
+    row.engine._handle_line("Waiting for changes from server")
+    # the new round completes almost immediately
+    row.engine._handle_line(
+        "Synchronization complete at 12:00:00  "
+        "(3 items transferred, 0 skipped, 0 failed)")
+    message = row.main.events[-1][2]
+    m = re.search(r"in (\d+(?:\.\d+)?) s", message)
+    assert m, message
+    assert float(m.group(1)) < 5
 
 
 def test_start_logs_the_short_command_summary(row, monkeypatch, tmp_path):

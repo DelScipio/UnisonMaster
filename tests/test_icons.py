@@ -86,6 +86,20 @@ def test_icon_path_repairs_an_undecodable_file(icon_dir):
     assert text == icons.ICONS["watch"].replace("@C@", "#2f9e44")
 
 
+def test_icon_path_survives_a_write_failure(icon_dir, monkeypatch):
+    """ensure_icons() runs before the window exists (app.main()); a disk-full
+    or IsADirectoryError writing the SVG must not crash startup — a missing
+    icon just renders blank."""
+    import pathlib
+
+    def boom(self, *args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pathlib.Path, "write_text", boom)
+    path = icons.icon_path("sync", "#123456")
+    assert path.endswith("sync-123456.svg")
+
+
 def test_icon_path_normalises_hash_and_case_to_one_file(icon_dir):
     p1 = icons.icon_path("sync", "#FF0000")
     p2 = icons.icon_path("sync", "ff0000")

@@ -17,8 +17,8 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from .unison_cmd import cleanup_wrapper, common_args, prepare_unison_process, roots
 from .log_model import skipped_deletion_path  # re-exported: callers import it from here
+from .unison_cmd import cleanup_wrapper, common_args, prepare_unison_process, roots
 
 _WIPE_SNIPPET = "has been completely emptied"
 
@@ -274,7 +274,8 @@ class DeletionsDialog(QDialog):
     def _next_job(self, code: int, done_rels: list[str]):
         if code != 0:
             self.main.log(
-                f"[{self.row.display_name()}] deletion resolution failed (code {code}).")
+                f"[{self.row.display_name()}] deletion resolution failed (code {code}).",
+                level="error")
             # jobs before the failed one already ran to completion (their
             # rels are already folded into done_rels): keep them resolved
             # (same recovery ConflictsDialog._apply_finished gets via its
@@ -394,14 +395,14 @@ def offer_wipe_recovery(row):
 
     def _done(code: int):
         if code == 0:
-            ok = "finished"
+            ok, level = "finished", "info"
         elif code == 1:
             # -nodeletion on the restored-into root held some deletions
             # (debris created there after the wipe): the restore itself
             # succeeded, the held items are listed in the log above
-            ok = "finished (some deletions were held back — see the log)"
+            ok, level = "finished (some deletions were held back — see the log)", "warn"
         else:
-            ok = f"failed (code {code})"
-        row.main.log(f"[{row.display_name()}] wipe recovery {ok}.")
+            ok, level = f"failed (code {code})", "error"
+        row.main.log(f"[{row.display_name()}] wipe recovery {ok}.", level=level)
 
     run_unison_job(row, p, row.main, args, _done)

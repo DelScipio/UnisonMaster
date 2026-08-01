@@ -73,8 +73,7 @@ class ProfileRow(QFrame):
         self.remote_label.setWordWrap(True)
         self._refresh_label()
 
-        self.status = QLabel("●")
-        self.status.setToolTip("Idle")
+        self.status = QLabel()
         self.state_label = QLabel()
         self.state_label.setObjectName("subtle")
 
@@ -188,13 +187,15 @@ class ProfileRow(QFrame):
         if not ok:
             self.main.log(
                 f"ERROR: could not open local folder {self.profile['local']} "
-                "(missing, or no handler registered).")
+                "(missing, or no handler registered).", level="error")
 
     def _copy_command(self):
         """A shell-pasteable, one-shot sync run of this profile at the
         current settings. It omits the per-run -sshcmd wrapper that
         prepare_unison_process adds to the real invocation (there is
-        nothing to paste for a throwaway temp file), and in watch mode the
+        nothing to paste for a throwaway temp file, and for password
+        profiles that wrapper is what runs `sshpass -e ssh`, so this
+        command has no password handling either), and in watch mode the
         real run also appends -repeat watch|<secs>, which this one-shot
         command does not."""
         argv = build_argv(self.profile, watch=False, poll_fallback=False)
@@ -330,6 +331,7 @@ class ProfileRow(QFrame):
             self.main.persist()
             self._refresh_label()
             self._render_state_label()
+            self.main._refresh_pairs()
 
     def delete_profile(self):
         p = self.profile
@@ -440,13 +442,13 @@ class ProfileRow(QFrame):
                 ["ssh-keygen", "-R", spec], capture_output=True, text=True, timeout=15
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            self.main.log(f"ERROR running ssh-keygen: {exc}")
+            self.main.log(f"ERROR running ssh-keygen: {exc}", level="error")
             return
         out = (result.stdout + result.stderr).strip()
         if out:
             self.main.log(out)
         if result.returncode != 0:
-            self.main.log(f"ssh-keygen -R failed (code {result.returncode}).")
+            self.main.log(f"ssh-keygen -R failed (code {result.returncode}).", level="error")
             return
         self.main.log(f"Old key for {spec} removed from known_hosts.")
         if clicked is retry_btn:

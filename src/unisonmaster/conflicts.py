@@ -341,7 +341,7 @@ class ConflictsDialog(QDialog):
         if code == 0:
             self.main.log(f"[{name}] conflict resolution finished.")
         else:
-            self.main.log(f"[{name}] conflict resolution failed (code {code}).")
+            self.main.log(f"[{name}] conflict resolution failed (code {code}).", level="error")
         self._rescan()
 
     # ---------- lifecycle ----------

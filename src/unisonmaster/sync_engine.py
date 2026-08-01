@@ -79,6 +79,7 @@ class SyncEngine(QObject):
         self._poll_fallback = False     # no remote fsmonitor: periodic polling
         self._restart_delay = 5         # auto-restart backoff (seconds)
         self._start_time = 0.0
+        self._round_start_time = 0.0    # reset at each round boundary; see _emit
         self._pct: int | None = None    # last transfer percentage this run
         self._activity_file: str | None = None  # last per-file action line
         self._retry_secs = 0            # delay shown by the retry label
@@ -123,6 +124,7 @@ class SyncEngine(QObject):
         self._held_deletions = []
         self._last_watch = watch
         self._start_time = time.monotonic()
+        self._round_start_time = self._start_time
         self._pct = None
         self.process = proc
         self.view._set_status("connect")
@@ -173,6 +175,10 @@ class SyncEngine(QObject):
             # syncs have no such line and are flushed in _on_finished instead.
             if "Sleeping for" in s or "Waiting for changes from server" in s:
                 self._round_ended()
+                # this round is over; the next one's elapsed time (used by
+                # _emit's "Synced ... in N s") should count from here, not
+                # from when the process itself started
+                self._round_start_time = time.monotonic()
             if "Waiting for changes from server" in s:
                 self._clear_progress()  # watch burst finished
                 if self._last_watch and self.process:
@@ -196,7 +202,7 @@ class SyncEngine(QObject):
 
     def _emit(self, line: str):
         """Classify one raw unison line and hand it to the log."""
-        result = classify(line, elapsed=time.monotonic() - self._start_time)
+        result = classify(line, elapsed=time.monotonic() - self._round_start_time)
         if result is None:
             return
         level, message = result

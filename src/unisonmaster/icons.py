@@ -109,7 +109,13 @@ def icon_path(name: str, color: str = NEUTRAL) -> str:
     except (OSError, UnicodeDecodeError):
         stale = True
     if stale:
-        path.write_text(expected)
+        try:
+            path.write_text(expected)
+        except OSError:
+            # ensure_icons() runs in app.main() before the window exists: a
+            # disk-full or IsADirectoryError here must not crash startup.
+            # A missing/stale icon renders blank, which is survivable.
+            pass
     return path.as_posix()
 
 

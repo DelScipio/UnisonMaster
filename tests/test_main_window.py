@@ -67,3 +67,52 @@ def test_pair_dropdown_tracks_added_rows(window):
     window.profiles.append(dict(PROFILE))
     window._add_row(window.profiles[0])
     assert window.log_panel.pair_combo.findText("Test") >= 0
+
+
+# ---------- log shim level forwarding (I1) ----------
+
+
+def test_log_shim_defaults_to_info_level(window):
+    window.log("plain message")
+    assert window.log_panel._events[-1].level == "info"
+
+
+def test_log_shim_forwards_error_level(window):
+    window.log("boom", level="error")
+    assert window.log_panel._events[-1].level == "error"
+    # and it must survive the "Errors only" filter
+    window.log_panel.level_combo.setCurrentIndex(2)
+    assert "boom" in window.log_panel.view.toPlainText()
+
+
+def test_log_shim_error_level_survives_warnings_and_errors_filter(window):
+    window.log("boom", level="error")
+    window.log_panel.level_combo.setCurrentIndex(1)  # warnings and errors
+    assert "boom" in window.log_panel.view.toPlainText()
+
+
+# ---------- pair dropdown refresh on rename (I2) ----------
+
+
+def test_edit_profile_refreshes_the_log_pair_dropdown(window):
+    window.profiles.append(dict(PROFILE))
+    window._add_row(window.profiles[0])
+    assert window.log_panel.pair_combo.findText("Test") >= 0
+
+    class StubDialog:
+        def exec(self):
+            return True
+
+        def profile(self):
+            return {**PROFILE, "name": "Renamed"}
+
+    import unisonmaster.profile_row as pr
+    orig_profile_dialog = pr.ProfileDialog
+    pr.ProfileDialog = lambda parent, profile: StubDialog()
+    try:
+        window.rows[0].edit_profile()
+    finally:
+        pr.ProfileDialog = orig_profile_dialog
+
+    assert window.log_panel.pair_combo.findText("Renamed") >= 0
+    assert window.log_panel.pair_combo.findText("Test") < 0

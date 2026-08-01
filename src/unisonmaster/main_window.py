@@ -178,7 +178,7 @@ class MainWindow(QMainWindow):
         self.rows.append(row)
         row.select_box.toggled.connect(self.update_toolbar)
         self.update_toolbar()
-        self.log_panel.set_pairs([r.display_name() for r in self.rows])
+        self._refresh_pairs()
 
     def remove_row(self, row: ProfileRow):
         self.report_progress(row, None, "")
@@ -188,6 +188,13 @@ class MainWindow(QMainWindow):
         self.rows_layout.removeWidget(row)
         row.deleteLater()
         self.update_toolbar()
+        self._refresh_pairs()
+
+    def _refresh_pairs(self):
+        """Rebuild the log's pair dropdown from the current rows. Needed
+        whenever a row is added, removed, or renamed (edit_profile can
+        change the display name via the 'name' field or the 'local' path
+        fallback)."""
         self.log_panel.set_pairs([r.display_name() for r in self.rows])
 
     def selected_rows(self) -> list[ProfileRow]:
@@ -267,16 +274,21 @@ class MainWindow(QMainWindow):
         self.global_progress.setValue(pct)
         self.global_progress.show()
 
-    def log(self, text: str, raw: bool = False):
+    def log(self, text: str, raw: bool = False, level: str = "info"):
         """Application-level message with no pair attached.
 
         `raw` is accepted and ignored: it used to suppress the timestamp, and
         the panel now stamps every line. Kept so the existing call sites need
         no change.
+
+        `level` defaults to "info" so the many call sites that never
+        classified their own severity keep behaving exactly as before; pass
+        "warn"/"error" explicitly at sites that know they're reporting a
+        failure.
         """
         for line in text.rstrip().splitlines():
             if line.strip():
-                self.log_panel.log(line)
+                self.log_panel.log(line, level=level)
 
     def log_event(self, pair: str, level: str, message: str):
         """A classified line from one pair's unison process."""
