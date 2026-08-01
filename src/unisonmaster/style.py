@@ -98,9 +98,14 @@ QMenu {
     background: #2b3138; border: 1px solid #3a414b; border-radius: 8px;
     padding: 5px 0;
 }
-QMenu::item { padding: 6px 16px; }
+/* styling ::item padding stops Qt reserving its own icon column, so the
+   column has to be reserved here (left padding) and the icon positioned
+   inside it (::icon left) — otherwise icons sit flush against the border
+   while the labels keep their own indent */
+QMenu::item { padding: 6px 18px 6px 38px; }
 QMenu::item:selected { background: #2f6feb; }
-QMenu::separator { height: 1px; background: #3a414b; margin: 4px 0; }
+QMenu::icon { left: 13px; }
+QMenu::separator { height: 1px; background: #3a414b; margin: 4px 12px; }
 """
 
 
