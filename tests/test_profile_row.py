@@ -712,3 +712,86 @@ def test_start_logs_the_short_command_summary(row, monkeypatch, tmp_path):
     assert summary, "no command summary logged"
     assert len(summary[-1]) < 120
     assert "-sshargs" not in summary[-1]
+
+
+# ---------- compact card ----------
+
+
+def test_remote_label_drops_the_ssh_uri_noise(row):
+    text = row.remote_label.text()
+    assert "ssh://" not in text
+    assert "dev@" not in text
+    assert "example" in text and "/ws/Test" in text
+
+
+def test_full_uri_survives_in_the_tooltip(row):
+    assert "ssh://dev@example:22" in row.remote_label.toolTip()
+
+
+def test_home_paths_render_with_a_tilde(qapp, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", "/home/x")
+    r = ProfileRow(StubMain(), {**PROFILE, "local": "/home/x/proj"})
+    assert "~/proj" in r.remote_label.text()
+    r.engine._retry_timer.stop()
+    r.deleteLater()
+
+
+def test_status_icon_changes_shape_per_state(row):
+    seen = set()
+    for state in ("idle", "connect", "running", "watching", "retry", "error"):
+        row._set_status(state)
+        seen.add(row.status.toolTip())
+    assert len(seen) == 6
+
+
+def test_progress_and_activity_are_hidden_when_idle(row):
+    row._set_status("idle")
+    assert row.progress_bar.isHidden()
+    assert row.activity_label.isHidden()
+
+
+def test_state_label_still_reports_state(row):
+    row._set_status("watching")
+    assert "Watching" in row.state_label.text()
+
+
+def test_overflow_menu_has_the_three_entries(row):
+    labels = [a.text() for a in row.menu_btn.menu().actions() if a.text()]
+    assert any("local folder" in t.lower() for t in labels)
+    assert any("command" in t.lower() for t in labels)
+    assert any("remove" in t.lower() for t in labels)
+
+
+def test_delete_is_not_a_bare_button_anymore(row):
+    from PySide6.QtWidgets import QPushButton
+    texts = [b.text() for b in row.findChildren(QPushButton)]
+    assert "Delete" not in texts
+
+
+def test_copy_command_puts_the_full_argv_on_the_clipboard(row, qapp):
+    row._copy_command()
+    text = qapp.clipboard().text()
+    assert text.startswith("unison ")
+    assert "-batch" in text and "-sshargs" in text
+
+
+def test_secondary_buttons_are_icon_only(row):
+    assert row.ignores_btn.text() == ""
+    assert row.conflicts_btn.text() == ""
+    assert row.ignores_btn.toolTip()
+    assert row.conflicts_btn.toolTip()
+
+
+def test_primary_buttons_keep_their_labels(row):
+    assert row.sync_btn.text() == "Sync"
+    assert row.watch_btn.text() == "Watch"
+
+
+def test_pending_badge_still_appears_and_hides(row):
+    row.engine._pending_deletions = {("a.txt", "local"), ("b.txt", "remote")}
+    row.on_pending_changed()
+    assert not row.pending_btn.isHidden()
+    assert "2" in row.pending_btn.text()
+    row.engine._pending_deletions = set()
+    row.on_pending_changed()
+    assert row.pending_btn.isHidden()

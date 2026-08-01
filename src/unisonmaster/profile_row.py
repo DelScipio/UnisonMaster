@@ -8,17 +8,21 @@ import subprocess
 from html import escape
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, Qt, QUrl
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
-    QPushButton, QVBoxLayout,
+    QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QVBoxLayout,
 )
 
 from .conflicts import ConflictsDialog
 from .deletion_guard import DeletionsDialog, offer_wipe_recovery
 from .dialogs import IgnoresDialog, ProfileDialog
+from .icons import STATE_COLORS, STATE_ICONS, icon
+from .log_model import short_path
 from .status_text import state_label
 from .sync_engine import SyncEngine
+from .unison_cmd import build_argv
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -70,19 +74,21 @@ class ProfileRow(QFrame):
         self.status.setToolTip("Idle")
         self.state_label = QLabel()
         self.state_label.setObjectName("subtle")
-        self._set_status("idle")
 
-        self.ignores_btn = QPushButton("Ignores")
-        self.conflicts_btn = QPushButton("Conflicts")
-        self.conflicts_btn.setToolTip("Inspect files changed on both sides and pick a direction")
-        self.sync_btn = QPushButton("Sync")
+        self.ignores_btn = self._icon_button("filter", "Ignore patterns")
+        self.conflicts_btn = self._icon_button(
+            "merge", "Inspect files changed on both sides and pick a direction")
+        self.edit_btn = self._icon_button("edit", "Edit this pair")
+
+        self.sync_btn = QPushButton(icon("sync", "#ffffff"), "Sync")
         self.sync_btn.setObjectName("accent")
-        self.watch_btn = QPushButton("Watch")
+        self.watch_btn = QPushButton(icon("watch", "#ffffff"), "Watch")
         self.watch_btn.setCheckable(True)
         self.watch_btn.setObjectName("watch")
-        edit_btn = QPushButton("Edit")
-        del_btn = QPushButton("Delete")
-        del_btn.setObjectName("danger")
+        self.watch_btn.setToolTip("Keep this pair continuously in sync")
+
+        self.menu_btn = self._icon_button("more", "More actions")
+        self.menu_btn.setMenu(self._build_menu())
 
         self.pending_btn = QPushButton()
         self.pending_btn.setObjectName("danger")
@@ -93,29 +99,32 @@ class ProfileRow(QFrame):
 
         self.ignores_btn.clicked.connect(self.edit_ignores)
         self.conflicts_btn.clicked.connect(self.manage_conflicts)
+        self.edit_btn.clicked.connect(self.edit_profile)
         self.sync_btn.clicked.connect(self.run_sync)
         self.watch_btn.clicked.connect(self.toggle_watch)
-        edit_btn.clicked.connect(self.edit_profile)
-        del_btn.clicked.connect(self.delete_profile)
 
         self.select_box = QCheckBox()
         self.select_box.setToolTip("Include in 'selection' actions")
 
+        # everything on one line: name on the left, state and actions right
         header = QHBoxLayout()
-        header.setSpacing(8)
+        header.setSpacing(6)
         header.addWidget(self.select_box)
         header.addWidget(self.status)
         header.addWidget(self.local_label)
         header.addStretch()
         header.addWidget(self.state_label)
+        header.addSpacing(6)
+        for b in (self.ignores_btn, self.conflicts_btn, self.edit_btn):
+            header.addWidget(b)
+        header.addSpacing(4)
+        header.addWidget(self.sync_btn)
+        header.addWidget(self.watch_btn)
+        header.addWidget(self.menu_btn)
 
-        buttons_row = QHBoxLayout()
-        buttons_row.setSpacing(6)
-        buttons_row.addStretch()
-        buttons_row.addWidget(self.pending_btn)
-        for b in (self.ignores_btn, self.conflicts_btn, self.sync_btn,
-                  self.watch_btn, edit_btn, del_btn):
-            buttons_row.addWidget(b)
+        pending_row = QHBoxLayout()
+        pending_row.addWidget(self.pending_btn)
+        pending_row.addStretch()
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -127,14 +136,59 @@ class ProfileRow(QFrame):
         self.activity_label.setObjectName("subtle")
         self.activity_label.hide()
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(6)
-        layout.addLayout(header)
-        layout.addWidget(self.remote_label)
-        layout.addWidget(self.progress_bar)
-        layout.addWidget(self.activity_label)
-        layout.addLayout(buttons_row)
+        body = QVBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(5)
+        body.addLayout(header)
+        body.addWidget(self.remote_label)
+        body.addLayout(pending_row)
+        body.addWidget(self.progress_bar)
+        body.addWidget(self.activity_label)
+
+        # state-coloured stripe down the left edge, readable at a glance
+        self.stripe = QFrame()
+        self.stripe.setObjectName("stripe")
+        self.stripe.setFixedWidth(3)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 9, 14, 9)
+        layout.setSpacing(11)
+        layout.addWidget(self.stripe)
+        layout.addLayout(body)
+
+        self._set_status("idle")
+
+    @staticmethod
+    def _icon_button(name: str, tip: str) -> QPushButton:
+        btn = QPushButton(icon(name), "")
+        btn.setObjectName("iconbtn")
+        btn.setToolTip(tip)
+        return btn
+
+    def _build_menu(self) -> QMenu:
+        menu = QMenu(self)
+        open_action = QAction(icon("folder"), "Open local folder", self)
+        open_action.triggered.connect(self._open_local)
+        copy_action = QAction(icon("sync"), "Copy full command", self)
+        copy_action.triggered.connect(self._copy_command)
+        remove_action = QAction(icon("trash", "#ff6b6b"), "Remove pair…", self)
+        remove_action.triggered.connect(self.delete_profile)
+        menu.addAction(open_action)
+        menu.addAction(copy_action)
+        menu.addSeparator()
+        menu.addAction(remove_action)
+        return menu
+
+    def _open_local(self):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.profile["local"]))
+
+    def _copy_command(self):
+        """The command that would run right now, given this profile and the
+        current settings — available whether or not a sync is in flight."""
+        argv = build_argv(self.profile, watch=False, poll_fallback=False)
+        QApplication.clipboard().setText("unison " + " ".join(argv))
+        self.main.log(f"Full unison command for {self.display_name()} copied "
+                      "to the clipboard.")
 
     # ---------- process handle (read-only view onto the engine) ----------
 
@@ -148,22 +202,27 @@ class ProfileRow(QFrame):
     def _refresh_label(self):
         p = self.profile
         self.local_label.setText(f"<b>{escape(self.display_name())}</b>")
+        port = f":{p['port']}" if p["port"] != 22 else ""
         self.remote_label.setText(
-            f"{p['local']}  ⇄  ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}"
+            f"{short_path(p['local'])}  ⇄  {p['host']}{port} {p['remote']}"
+        )
+        self.remote_label.setToolTip(
+            f"{p['local']}\n⇄ ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}"
         )
 
     # ---------- rendering (called by the engine) ----------
 
     def _set_status(self, state: str):
-        colors = {"idle": "gray", "connect": "deepskyblue", "running": "orange",
-                  "watching": "green", "retry": "#f0a24b", "error": "red"}
         tips = {"idle": "Idle", "connect": "Connecting…", "running": "Syncing…",
                 "watching": "Watching for changes",
                 "retry": "Connection lost — retrying",
                 "error": "Last attempt failed"}
         self._state = state
-        self.status.setStyleSheet(f"color: {colors[state]}; font-size: 16px;")
+        color = STATE_COLORS[state]
+        self.status.setPixmap(
+            icon(STATE_ICONS[state], color).pixmap(15, 15))
         self.status.setToolTip(tips[state])
+        self.stripe.setStyleSheet(f"background: {color}; border-radius: 2px;")
         self._render_state_label()
 
     def _render_state_label(self):
