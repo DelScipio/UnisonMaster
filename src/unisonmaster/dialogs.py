@@ -170,9 +170,18 @@ class SettingsDialog(QDialog):
         self.advanced_box = QGroupBox("Advanced")
         self.advanced_box.setCheckable(True)
         self.advanced_box.setLayout(advanced_form)
-        non_default = (
-            self.ciphers_box.isChecked() != DEFAULT_SETTINGS["fast_ciphers"]
-            or self.resume_box.isChecked() != DEFAULT_SETTINGS["large_file_resume"]
+        # Every control actually inside the section, paired with the
+        # settings key it edits — read from a single list so a control
+        # added to advanced_form later can't be forgotten here.
+        advanced_controls = (
+            (self.ciphers_box, "fast_ciphers"),
+            (self.resume_box, "large_file_resume"),
+            (self.threshold_spin, "large_file_threshold_mb"),
+        )
+        non_default = any(
+            (widget.isChecked() if isinstance(widget, QCheckBox) else widget.value())
+            != DEFAULT_SETTINGS[key]
+            for widget, key in advanced_controls
         )
         self.advanced_box.setChecked(non_default)
 

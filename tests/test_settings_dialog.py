@@ -59,8 +59,11 @@ def test_threshold_follows_the_resume_checkbox(dialog):
 def test_collapsed_advanced_still_reports_its_values(qapp):
     """Collapsing must not silently rewrite settings: a disabled child keeps
     its value, so OK on an untouched dialog is a no-op."""
-    stored = {**DEFAULT_SETTINGS, "fast_ciphers": True, "large_file_resume": False}
+    stored = {**DEFAULT_SETTINGS, "large_file_threshold_mb": 250}
     dlg = SettingsDialog(None, stored)
+    # A non-default value inside Advanced auto-opens the section, so
+    # collapse it explicitly here — that's the case this test is about.
+    dlg.advanced_box.setChecked(False)
     assert not dlg.advanced_box.isChecked()
     assert dlg.settings() == stored
     dlg.deleteLater()
@@ -69,4 +72,22 @@ def test_collapsed_advanced_still_reports_its_values(qapp):
 def test_advanced_opens_when_a_non_default_value_is_stored(qapp):
     dlg = SettingsDialog(None, {**DEFAULT_SETTINGS, "large_file_resume": True})
     assert dlg.advanced_box.isChecked()
+    dlg.deleteLater()
+
+
+def test_advanced_opens_for_a_non_default_threshold(qapp):
+    """threshold_spin also lives inside Advanced; a non-default value there
+    must auto-open the section just like ciphers_box/resume_box do."""
+    dlg = SettingsDialog(None, {**DEFAULT_SETTINGS, "large_file_threshold_mb": 250})
+    assert dlg.advanced_box.isChecked()
+    dlg.deleteLater()
+
+
+def test_deletion_guard_defaults_on_when_missing(qapp):
+    """An empty settings dict (first run, or a pre-upgrade settings.json
+    missing a key) must fall back to exactly DEFAULT_SETTINGS — pinning all
+    six inline settings.get(key, <default>) fallbacks in dialogs.py against
+    config.DEFAULT_SETTINGS."""
+    dlg = SettingsDialog(settings={})
+    assert dlg.settings() == DEFAULT_SETTINGS
     dlg.deleteLater()
