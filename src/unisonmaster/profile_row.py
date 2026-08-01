@@ -4,6 +4,7 @@ SyncEngine this row owns; the row renders the engine's state and hosts the
 dialogs the engine asks for."""
 
 import os
+import shlex
 import subprocess
 from html import escape
 from typing import TYPE_CHECKING
@@ -54,7 +55,9 @@ class ElidedLabel(QLabel):
 
 
 class ProfileRow(QFrame):
-    """List card: description + Ignores / Sync / Watch / Edit / Delete buttons."""
+    """List card: description, state icon, Ignores / Conflicts / Edit icon
+    buttons, Sync / Watch buttons, and an overflow menu (open folder, copy
+    command, delete)."""
 
     def __init__(self, main: "MainWindow", profile: dict):
         super().__init__()
@@ -163,6 +166,7 @@ class ProfileRow(QFrame):
         btn = QPushButton(icon(name), "")
         btn.setObjectName("iconbtn")
         btn.setToolTip(tip)
+        btn.setAccessibleName(tip)
         return btn
 
     def _build_menu(self) -> QMenu:
@@ -180,13 +184,21 @@ class ProfileRow(QFrame):
         return menu
 
     def _open_local(self):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(self.profile["local"]))
+        ok = QDesktopServices.openUrl(QUrl.fromLocalFile(self.profile["local"]))
+        if not ok:
+            self.main.log(
+                f"ERROR: could not open local folder {self.profile['local']} "
+                "(missing, or no handler registered).")
 
     def _copy_command(self):
-        """The command that would run right now, given this profile and the
-        current settings — available whether or not a sync is in flight."""
+        """A shell-pasteable, one-shot sync run of this profile at the
+        current settings. It omits the per-run -sshcmd wrapper that
+        prepare_unison_process adds to the real invocation (there is
+        nothing to paste for a throwaway temp file), and in watch mode the
+        real run also appends -repeat watch|<secs>, which this one-shot
+        command does not."""
         argv = build_argv(self.profile, watch=False, poll_fallback=False)
-        QApplication.clipboard().setText("unison " + " ".join(argv))
+        QApplication.clipboard().setText(shlex.join(["unison"] + argv))
         self.main.log(f"Full unison command for {self.display_name()} copied "
                       "to the clipboard.")
 

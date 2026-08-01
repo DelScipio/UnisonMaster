@@ -1,5 +1,6 @@
 """Watch supervisor: retry scheduling, cancellation, and status feedback."""
 
+import shlex
 import time
 
 import pytest
@@ -737,15 +738,33 @@ def test_home_paths_render_with_a_tilde(qapp, monkeypatch, tmp_path):
 
 
 def test_status_icon_changes_shape_per_state(row):
-    seen = set()
+    """Six states, six distinct pixmaps. Tooltip text alone doesn't prove
+    this: running and retry share the colour #f0a24b (STATE_COLORS), so the
+    icon *shape* (STATE_ICONS) is their only visual differentiator, and the
+    stripe's colour must still track the state too."""
+    from unisonmaster.icons import STATE_COLORS
+
+    keys = set()
     for state in ("idle", "connect", "running", "watching", "retry", "error"):
         row._set_status(state)
-        seen.add(row.status.toolTip())
-    assert len(seen) == 6
+        pixmap = row.status.pixmap()
+        assert not pixmap.isNull()
+        keys.add(pixmap.cacheKey())
+        assert STATE_COLORS[state] in row.stripe.styleSheet()
+    assert len(keys) == 6
 
 
-def test_progress_and_activity_are_hidden_when_idle(row):
-    row._set_status("idle")
+def test_progress_and_activity_hide_after_being_shown(row):
+    """hide_progress()/_set_activity("") — what sync_engine._clear_progress
+    calls when a run finishes — must actually hide widgets that were shown,
+    not just widgets that were never shown in the first place."""
+    row.show_progress(50, "x")
+    row._set_activity("copying foo")
+    assert not row.progress_bar.isHidden()
+    assert not row.activity_label.isHidden()
+
+    row.hide_progress()
+    row._set_activity("")
     assert row.progress_bar.isHidden()
     assert row.activity_label.isHidden()
 
@@ -773,6 +792,19 @@ def test_copy_command_puts_the_full_argv_on_the_clipboard(row, qapp):
     text = qapp.clipboard().text()
     assert text.startswith("unison ")
     assert "-batch" in text and "-sshargs" in text
+    # round trip: shell-splitting the copied text back must reproduce the
+    # exact argv build_argv() produced (-sshargs is one argv element with
+    # embedded spaces; a naive " ".join() breaks this).
+    assert shlex.split(text)[1:] == build_argv(row.profile, watch=False, poll_fallback=False)
+
+
+def test_copy_command_quotes_ignore_patterns_with_spaces_and_globs(row, qapp):
+    row.profile["ignores"] = ["Name *.tmp"]
+    row._copy_command()
+    text = qapp.clipboard().text()
+    assert shlex.split(text)[1:] == build_argv(row.profile, watch=False, poll_fallback=False)
+    # the pattern must survive as a single shell token
+    assert "'Name *.tmp'" in text or '"Name *.tmp"' in text
 
 
 def test_secondary_buttons_are_icon_only(row):
