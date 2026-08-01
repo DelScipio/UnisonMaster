@@ -11,7 +11,7 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 
 ## Features
 
-- **Folder pairs** — local folder ⇄ `ssh://user@host:port/path`, managed as cards with per-pair name, status indicator, and actions.
+- **Folder pairs** — local folder ⇄ `ssh://user@host:port/path`, managed as compact cards with a per-pair name, a state icon and colour stripe, and actions on the title line. Ignores, conflicts and edit are icon buttons; *Open local folder*, *Copy full command* and *Remove pair* live in the ⋯ menu.
 - **One-shot sync** — batch mode with `-prefer newer`, no prompts.
 - **Watch mode (daemon)** — continuous sync via `unison -repeat watch`, supervised:
   - auto-restarts with exponential backoff (5 s → 60 s) if the connection drops;
@@ -25,7 +25,7 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 - **Batch actions** — smart toolbar buttons that act on the checked selection, or on everything when nothing is selected; select/deselect all; stop all. Keyboard shortcuts: add folder (`Ctrl+N`), settings (`Ctrl+,`), sync all (`Ctrl+Shift+S`), stop all (`Ctrl+.`), quit (`Ctrl+Q`).
 - **Host key changes** — detects the classic `Host key verification failed` after a server rebuild and offers to clean the stale `known_hosts` entry (`ssh-keygen -R`) and retry, with an explicit MITM warning.
 - **Password or key auth** — SSH keys by default; optional password auth via `sshpass` (passed through the `SSHPASS` environment variable, never on the command line).
-- **Live log** — timestamped, color-coded output console (commands, errors, warnings, successes), with a live substring filter to narrow the view without losing buffered lines.
+- **Live log** — every line tagged with the pair it came from (colour-coded) and translated out of unison's jargon: `[END] copying x` reads *Copied x*, held deletions read *Held back deletion of …*. Filter by pair, by severity (all / warnings and errors / errors only), or by substring. The ~600-character unison command line is summarised to one readable line; the full argv is on the card's ⋯ menu.
 
 ## Requirements
 
@@ -71,6 +71,8 @@ python3 -m venv .venv
 5. Use the toolbar to sync/watch **all** pairs or just the **checked** ones, and **Stop all** to shut everything down.
 
 ### How the Unison command is built
+
+This is what actually runs. The log shows a one-line summary instead; use *Copy full command* in a card's ⋯ menu to get the real argv on your clipboard.
 
 ```
 unison <local> ssh://<user>@<host>:<port>/<remote> \
