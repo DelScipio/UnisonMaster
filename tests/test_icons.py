@@ -76,6 +76,16 @@ def test_icon_path_repairs_a_corrupt_file(icon_dir):
     assert "not an svg" not in open(path).read()
 
 
+def test_icon_path_repairs_an_undecodable_file(icon_dir):
+    path = icons.icon_path("watch", "#2f9e44")
+    with open(path, "wb") as f:
+        f.write(b"\xff\xfe\x00garbage\x80\x81")
+    result = icons.icon_path("watch", "#2f9e44")
+    assert result == path
+    text = open(path, encoding="utf-8").read()
+    assert text == icons.ICONS["watch"].replace("@C@", "#2f9e44")
+
+
 def test_icon_path_normalises_hash_and_case_to_one_file(icon_dir):
     p1 = icons.icon_path("sync", "#FF0000")
     p2 = icons.icon_path("sync", "ff0000")

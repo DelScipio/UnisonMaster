@@ -104,7 +104,11 @@ def icon_path(name: str, color: str = NEUTRAL) -> str:
     ICON_DIR.mkdir(parents=True, exist_ok=True)
     path = ICON_DIR / f"{name}-{color.lstrip('#')}.svg"
     expected = source.replace("@C@", color)
-    if not path.exists() or path.read_text() != expected:
+    try:
+        stale = path.read_text() != expected
+    except (OSError, UnicodeDecodeError):
+        stale = True
+    if stale:
         path.write_text(expected)
     return path.as_posix()
 
