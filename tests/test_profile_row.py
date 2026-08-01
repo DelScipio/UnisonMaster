@@ -713,16 +713,27 @@ def test_unknown_line_is_passed_through_verbatim(row):
 # ---------- per-round elapsed time in watch mode (M3) ----------
 
 
-def test_watch_round_duration_reflects_the_round_not_the_process(row):
+def test_watch_round_duration_reflects_the_round_not_the_process(row, monkeypatch):
     """A watch that's been running for an hour must not report an hour of
-    elapsed time for a round that actually took a few seconds."""
+    elapsed time for a round that actually took a few seconds — and a real
+    idle gap between the boundary line and the next round's work must not
+    be folded into that duration either (that idle gap is exactly what the
+    polling fallback's 'Sleeping for 30 seconds' -> next round produces on
+    every single round, since the server has no unison-fsmonitor)."""
+    t = [10_000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: t[0])
     row.engine._last_watch = True
     row.engine.process = QProcess(row)
-    row.engine._start_time = time.monotonic() - 3600
-    row.engine._round_start_time = time.monotonic() - 3600
-    # boundary line: the previous (hour-old) round ends here, a new one begins
+    row.engine._start_time = t[0] - 3600
+    row.engine._round_start_time = t[0] - 3600
+    # boundary line: the previous (hour-old) round ends here
     row.engine._handle_line("Waiting for changes from server")
-    # the new round completes almost immediately
+    # a real idle gap before the next round's work begins
+    t[0] += 3600
+    # head of the next round's work
+    row.engine._handle_line("Looking for changes")
+    # the round's work itself takes a few seconds
+    t[0] += 3
     row.engine._handle_line(
         "Synchronization complete at 12:00:00  "
         "(3 items transferred, 0 skipped, 0 failed)")

@@ -173,12 +173,14 @@ class SyncEngine(QObject):
             # "Sleeping for" (polling fallback) or "Waiting for changes from
             # server" (fsmonitor) line, both already intercepted here. Manual
             # syncs have no such line and are flushed in _on_finished instead.
+            if "Looking for changes" in s:
+                # this is the head of the next round's work (initial,
+                # poll-triggered, or fsmonitor-triggered): the elapsed time
+                # used by _emit's "Synced ... in N s" should count from here,
+                # not from the idle boundary line or the process start
+                self._round_start_time = time.monotonic()
             if "Sleeping for" in s or "Waiting for changes from server" in s:
                 self._round_ended()
-                # this round is over; the next one's elapsed time (used by
-                # _emit's "Synced ... in N s") should count from here, not
-                # from when the process itself started
-                self._round_start_time = time.monotonic()
             if "Waiting for changes from server" in s:
                 self._clear_progress()  # watch burst finished
                 if self._last_watch and self.process:

@@ -101,7 +101,14 @@ def icon_path(name: str, color: str = NEUTRAL) -> str:
     the same way config.ensure_assets() never trusts a stale asset."""
     color = "#" + color.lower().lstrip("#")
     source = ICONS[name]
-    ICON_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        ICON_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # ensure_icons() runs in app.main() before the window exists: a
+        # full disk, a read-only home, or a path component that's a file
+        # must not crash startup. A missing/stale icon renders blank,
+        # which is survivable.
+        pass
     path = ICON_DIR / f"{name}-{color.lstrip('#')}.svg"
     expected = source.replace("@C@", color)
     try:

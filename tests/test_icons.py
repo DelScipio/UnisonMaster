@@ -100,6 +100,22 @@ def test_icon_path_survives_a_write_failure(icon_dir, monkeypatch):
     assert path.endswith("sync-123456.svg")
 
 
+def test_icon_path_survives_a_mkdir_failure(icon_dir, monkeypatch):
+    """ensure_icons() runs before the window exists (app.main()); a full
+    disk (ENOSPC), a read-only home (EROFS/EPERM), or a path component
+    that's a file (NotADirectoryError) raised by ICON_DIR.mkdir() must not
+    crash startup — same as a write failure, a missing icon just renders
+    blank."""
+    import pathlib
+
+    def boom(self, *args, **kwargs):
+        raise PermissionError("read-only fs")
+
+    monkeypatch.setattr(pathlib.Path, "mkdir", boom)
+    path = icons.icon_path("sync", "#123456")
+    assert path.endswith("sync-123456.svg")
+
+
 def test_icon_path_normalises_hash_and_case_to_one_file(icon_dir):
     p1 = icons.icon_path("sync", "#FF0000")
     p2 = icons.icon_path("sync", "ff0000")
