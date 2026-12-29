@@ -22,8 +22,8 @@ from .config import load_settings
 from .deletion_guard import MAX_CARDS, path_batches, restore_args, run_unison_job, stop_job
 from .log_model import fatal_reason
 from .unison_cmd import (
-    cleanup_wrapper, common_args, deletion_guard_args, prepare_unison_process,
-    process_env_and_sshcmd, roots, ssh_base_options,
+    cleanup_wrapper, common_args, deletion_guard_args, escape_pattern,
+    prepare_unison_process, process_env_and_sshcmd, roots, ssh_base_options,
 )
 
 # One line of the listing the "L" command prints, all columns fixed-width:
@@ -51,7 +51,7 @@ def settle_dates_args(profile: dict, others: list[str]) -> list[str]:
     args = (roots(profile) + ["-batch", "-auto"] + deletion_guard_args(profile)
             + common_args(profile) + ["-prefer", "newer", "-copyonconflict"])
     for rel in others:
-        args += ["-ignore", "Path " + re.sub(r"([][\\*?{},])", r"\\\1", rel)]
+        args += ["-ignore", "Path " + escape_pattern(rel)]
     return args
 
 
@@ -96,11 +96,11 @@ class ConflictsDialog(QDialog):
 
         rescan_btn = QPushButton("Rescan")
         rescan_btn.clicked.connect(self._rescan)
-        self.all_local_btn = QPushButton("All local ➜ remote")
+        self.all_local_btn = QPushButton("All local → remote")
         self.all_local_btn.setToolTip("Resolve every conflict keeping the LOCAL version")
         self.all_local_btn.clicked.connect(
             lambda: self._resolve(list(self.conflicts), "local"))
-        self.all_remote_btn = QPushButton("All remote ➜ local")
+        self.all_remote_btn = QPushButton("All remote → local")
         self.all_remote_btn.setToolTip("Resolve every conflict keeping the REMOTE version")
         self.all_remote_btn.clicked.connect(
             lambda: self._resolve(list(self.conflicts), "remote"))
@@ -318,9 +318,9 @@ class ConflictsDialog(QDialog):
         times_label = QLabel()
         times_label.setWordWrap(True)
 
-        local_btn = QPushButton("Local ➜ remote")
+        local_btn = QPushButton("Local → remote")
         local_btn.setToolTip("Keep the LOCAL version (upload it to the server)")
-        remote_btn = QPushButton("Remote ➜ local")
+        remote_btn = QPushButton("Remote → local")
         remote_btn.setToolTip("Keep the REMOTE version (download it from the server)")
         if self.conflicts[rel]["left"] == "deleted":
             local_btn.setText("Delete on server")
@@ -353,12 +353,16 @@ class ConflictsDialog(QDialog):
     def _refresh_times(self, rel: str):
         c = self.conflicts[rel]
         lt, rt = c["local_time"], c["remote_time"]
-        newer_local = lt is not None and (rt is None or lt > rt)
-        newer_remote = rt is not None and (lt is None or rt > lt)
+        # with one time missing (no answer yet, or deleted) neither is "newer"
+        known = lt is not None and rt is not None
+        newer_local = known and lt > rt
+        newer_remote = known and rt > lt
 
         def side(label: str, status: str, ts: float | None, newer: bool) -> str:
             color = "#6fcf7f" if newer else "#c8d0da"
             mark = " (newer)" if newer else ""
+            if status.startswith("props"):
+                status = "date or permissions only"
             return (f'<span style="color:#8b93a1;">{label}: {escape(status)} · </span>'
                     f'<span style="color:{color};">{_fmt_time(ts)}{mark}</span>')
 
@@ -373,7 +377,7 @@ class ConflictsDialog(QDialog):
     def _resolve(self, paths: list[str], direction: str):
         if not paths or self._busy():
             return
-        arrow = "local ➜ remote" if direction == "local" else "remote ➜ local"
+        arrow = "local → remote" if direction == "local" else "remote → local"
         if len(paths) > 1:
             loser = "server" if direction == "local" else "local"
             if QMessageBox.warning(

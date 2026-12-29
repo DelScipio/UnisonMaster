@@ -111,7 +111,7 @@ def test_offline_server_is_calm_and_the_watch_resumes_alone(lab, row, wait_until
 def test_manual_sync_with_the_server_off_does_not_retry(lab, row, wait_until):
     lab.fail_file.write_text(REFUSED)
     _sync(row, wait_until)
-    assert row.state_label.text() == "Offline"
+    assert row.state_label.full_text() == "Offline"
     assert not row.engine._retry_timer.isActive()
     assert _errors(row) == []
 

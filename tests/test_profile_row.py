@@ -16,6 +16,7 @@ class StubMain:
     def __init__(self):
         self.lines: list[str] = []
         self.events: list[tuple[str, str, str]] = []
+        self.profiles: list[dict] = []
 
     def log(self, text, raw=False, level="info"):
         self.lines.append(text)
@@ -513,27 +514,27 @@ def test_wipe_abort_on_manual_sync_offers_recovery_without_watch_changes(row, mo
 
 
 def test_state_label_idle_by_default(row):
-    assert row.state_label.text() == "Idle"
+    assert row.state_label.full_text() == "Idle"
 
 
 def test_state_label_shows_retry_delay(row):
     _fail_watch_process(row)
-    assert row.state_label.text().startswith("Reconnecting in ")
-    assert row.state_label.text().endswith(" s")
+    assert row.state_label.full_text().startswith("Reconnecting in ")
+    assert row.state_label.full_text().endswith(" s")
 
 
 def test_state_label_watching_reflects_poll_fallback(row):
     row._set_status("watching")
-    assert row.state_label.text() == "Watching (instant)"
+    assert row.state_label.full_text() == "Watching (instant)"
     row.engine._poll_fallback = True
     row._set_status("watching")
-    assert row.state_label.text() == "Watching (polling every 30 s)"
+    assert row.state_label.full_text() == "Watching (polling every 30 s)"
 
 
 def test_state_label_running_percent_updates(row):
     row._set_status("connect")
     row.engine._report_progress(45, "0/1 (1 MiB of 2 MiB) 2.4 MiB/s 00:13:30 ETA")
-    assert row.state_label.text() == "Syncing 45%"
+    assert row.state_label.full_text() == "Syncing 45%"
 
 
 def test_round_ended_records_last_sync(row):
@@ -541,7 +542,7 @@ def test_round_ended_records_last_sync(row):
     row.engine._round_ended()
     assert row.profile["last_sync"] > 0
     row._set_status("idle")
-    assert row.state_label.text().startswith("Idle · synced ")
+    assert row.state_label.full_text().startswith("Idle · synced ")
 
 
 def test_activity_hidden_by_default(row):
@@ -653,7 +654,7 @@ def test_edit_profile_carries_over_last_sync_and_refreshes_label(row):
 
     assert row.profile["last_sync"] == 12345.0
     assert row.profile["name"] == "Renamed"
-    assert row.state_label.text().startswith("Idle · synced ")
+    assert row.state_label.full_text().startswith("Idle · synced ")
 
 
 def test_edit_profile_without_prior_last_sync_stays_absent(row):
@@ -679,7 +680,7 @@ def test_edit_profile_without_prior_last_sync_stays_absent(row):
         pr.ProfileDialog = orig_profile_dialog
 
     assert "last_sync" not in row.profile
-    assert row.state_label.text() == "Idle"
+    assert row.state_label.full_text() == "Idle"
 
 
 # ---------- stale retry status after cancel ----------
@@ -690,7 +691,7 @@ def test_stop_watch_during_retry_resets_status_to_idle(row):
     assert row.engine._retry_timer.isActive()
     row.stop_watch()
     assert not row.engine._retry_timer.isActive()
-    assert row.state_label.text().startswith("Idle")
+    assert row.state_label.full_text().startswith("Idle")
     assert row.status.toolTip() == "Idle"
 
 
@@ -818,7 +819,7 @@ def test_progress_and_activity_hide_after_being_shown(row):
 
 def test_state_label_still_reports_state(row):
     row._set_status("watching")
-    assert "Watching" in row.state_label.text()
+    assert "Watching" in row.state_label.full_text()
 
 
 def test_overflow_menu_has_the_three_entries(row):

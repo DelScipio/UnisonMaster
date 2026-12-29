@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
 )
 
 from .gitignore_db import GitignoreDB, convert
+from .style import fit_height
+from .unison_cmd import escape_pattern
 
 
 class IgnorePacksDialog(QDialog):
@@ -56,6 +58,12 @@ class IgnorePacksDialog(QDialog):
         layout.addWidget(self.search_edit)
         layout.addLayout(panes, stretch=1)
         layout.addWidget(self.status_label)
+        caution = QLabel(
+            "⚠ These lists are written for Git, not for backups: many also skip .env "
+            "files, databases, logs, or folders named build and lib. Remove what you "
+            "want synced after inserting.")
+        caution.setWordWrap(True)
+        layout.addWidget(caution)
         layout.addWidget(buttons)
 
         self.db = GitignoreDB(self)
@@ -236,6 +244,10 @@ class IgnoreWizardDialog(QDialog):
 
     # --- current pattern ---
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        fit_height(self)
+
     def _type_index(self) -> int:
         return self.type_group.checkedId()
 
@@ -268,13 +280,13 @@ class IgnoreWizardDialog(QDialog):
             return
         if self._type_index() == 2 and self.local_root:
             rel = os.path.relpath(path, self.local_root)
-            if rel.startswith(".."):
+            if rel == "." or rel.split(os.sep)[0] == "..":
                 QMessageBox.warning(self, "Outside the folder",
-                                    "The chosen path is not inside the synced folder.")
+                                    "Choose something inside the synced folder.")
                 return
-            self.value_edit.setText(rel)
+            self.value_edit.setText(escape_pattern(rel))
         else:
-            self.value_edit.setText(os.path.basename(path))
+            self.value_edit.setText(escape_pattern(os.path.basename(path)))
 
     def _open_packs(self):
         dlg = IgnorePacksDialog(self)

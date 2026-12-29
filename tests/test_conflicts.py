@@ -81,7 +81,7 @@ def test_deleted_side_says_that_it_deletes(lab, row, wait_until):
     (lab.b / "f").unlink()
     dlg = _scan(row, wait_until)
     to_remote, to_local = dlg._widgets["f"]["buttons"]
-    assert (to_remote.text(), to_local.text()) == ("Local ➜ remote", "Delete locally")
+    assert (to_remote.text(), to_local.text()) == ("Local → remote", "Delete locally")
     to_local.click()
     _settled(dlg, wait_until)
     assert not (lab.a / "f").exists()

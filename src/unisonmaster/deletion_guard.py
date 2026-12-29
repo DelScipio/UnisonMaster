@@ -20,7 +20,9 @@ from PySide6.QtWidgets import (
 )
 
 from .log_model import classify, skipped_deletion_path  # re-exported: callers import it from here
-from .unison_cmd import backup_args, cleanup_wrapper, common_args, prepare_unison_process, roots
+from .unison_cmd import (
+    backup_args, cleanup_wrapper, common_args, direction, prepare_unison_process, roots,
+)
 
 _WIPE_SNIPPET = "has been completely emptied"
 
@@ -466,7 +468,9 @@ def offer_wipe_recovery(row, resume_watch: bool = False):
         "not mounted, cancel, mount it, and sync again."
     )
     restore_btn = box.addButton("Copy everything back", QMessageBox.ButtonRole.AcceptRole)
-    delete_btn = box.addButton(f"Empty {alive} too…", QMessageBox.ButtonRole.DestructiveRole)
+    # a one-way copy never deletes, so it does not offer to
+    delete_btn = direction(p) == "both" and box.addButton(
+        f"Empty {alive} too…", QMessageBox.ButtonRole.DestructiveRole)
     cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
     box.setDefaultButton(cancel_btn)
     box.exec()

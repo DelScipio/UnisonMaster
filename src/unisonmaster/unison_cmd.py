@@ -2,8 +2,10 @@
 
 import glob
 import os
+import re
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -77,6 +79,11 @@ def _ssh_options(settings: dict) -> str:
     return " ".join(ssh_base_options(settings))
 
 
+def escape_pattern(path: str) -> str:
+    """path as a Name/Path pattern that matches just that path."""
+    return re.sub(r"([][\\*?{},])", r"\\\1", path)
+
+
 def add_user_bin_to_path() -> None:
     """Desktop launches often lack ~/.local/bin, where a static unison and its
     unison-fsmonitor (which unison itself looks up on PATH) tend to live."""
@@ -84,6 +91,21 @@ def add_user_bin_to_path() -> None:
     path = os.environ.get("PATH", os.defpath).split(os.pathsep)
     if user_bin not in path:
         os.environ["PATH"] = os.pathsep.join([*path, user_bin])
+
+
+def local_unison_version() -> str:
+    """What `unison -version` prints here, "" when it cannot run."""
+    try:
+        return subprocess.run(["unison", "-version"], capture_output=True, text=True,
+                              timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def has_fsmonitor() -> bool:
+    """unison looks for its helper on PATH and beside its own binary."""
+    beside = os.path.join(os.path.dirname(shutil.which("unison") or ""), "unison-fsmonitor")
+    return bool(shutil.which("unison-fsmonitor")) or os.access(beside, os.X_OK)
 
 
 def preflight(profile: dict) -> str | None:
@@ -96,6 +118,9 @@ def preflight(profile: dict) -> str | None:
         # all deleted
         return (f"The local folder {profile['local']} does not exist. If it is on another "
                 "drive, connect it first. Nothing was synced.")
+    if direction(profile) not in DIRECTIONS:
+        return (f"This pair syncs in a way this version does not know "
+                f"(“{direction(profile)}”). Edit it, or update UnisonMaster.")
     if profile.get("password") and not shutil.which("sshpass"):
         return ("This pair uses a password, which needs the 'sshpass' program. "
                 "Install it, or use an SSH key.")
@@ -139,6 +164,35 @@ def common_args(profile: dict) -> list[str]:
     return args
 
 
+# Which way a pair syncs. A pair without the key is two-way.
+DIRECTIONS = ("both", "to_remote", "to_local")
+
+
+def direction(profile: dict) -> str:
+    return profile.get("direction", "both")
+
+
+def one_way_args(profile: dict) -> list[str]:
+    """Flags of a one-way copy; empty for a two-way pair.
+
+    -force <source> settles every difference in favour of the source.
+    -nodeletion <target> keeps files that exist only there (without it -force
+    deletes them). The three flags on the source are a safety net: whatever
+    unison decides, it may not touch that side. Overwritten versions go to
+    the target's own ~/.unison/backup (central without -backupdir, so no path
+    is sent) and not next to the file: they are made on every edit and would
+    litter the target's Git repositories.
+    """
+    if direction(profile) == "both":
+        return []
+    source, target = roots(profile)
+    if direction(profile) == "to_local":
+        source, target = target, source
+    return ["-force", source, "-nodeletion", target,
+            "-nodeletion", source, "-nocreation", source, "-noupdate", source,
+            "-backup", "Name *", "-backuploc", "central", "-maxbackups", "5"]
+
+
 def deletion_guard_args(profile: dict) -> list[str]:
     """-nodeletion on both roots: unison never propagates a deletion by
     itself; each held item is listed as a 'skipped: … (would delete …)'
@@ -157,7 +211,7 @@ def build_argv(
 ) -> list[str]:
     """The complete argv for a sync or watch run of one pair.
 
-    No -prefer flag: files changed on both sides are SKIPPED (exit 1) for the
+    No -prefer flag on a two-way pair: files changed on both sides are SKIPPED (exit 1) for the
     Conflicts dialog instead of silently overwriting the older side. The
     dialog's -force reruns carry backup_args(), so the loser is preserved
     with one bulk-confirmed click. Conflict scans and deletion-guard reruns
@@ -167,7 +221,7 @@ def build_argv(
     """
     args = (roots(profile)
             + ["-batch", "-auto"]
-            + deletion_guard_args(profile)
+            + (one_way_args(profile) or deletion_guard_args(profile))
             + common_args(profile))
     if watch:
         args += ["-repeat", "watch" if not poll_fallback else str(POLL_INTERVAL_SEC)]

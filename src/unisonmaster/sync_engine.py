@@ -53,7 +53,7 @@ from .log_model import (
 )
 from .status_text import transfer_activity
 from .unison_cmd import (
-    build_argv, cleanup_wrapper, preflight, prepare_unison_process,
+    build_argv, cleanup_wrapper, direction, preflight, prepare_unison_process,
 )
 
 # unison removes its partial copies when asked to stop; killing it leaves
@@ -91,6 +91,7 @@ class SyncEngine(QObject):
         self._connected = False         # this run got through to the server
         self._offline = False           # server unreachable, retrying quietly
         self._held_log: list[tuple[str, str]] = []  # see _emit
+        self._closed = False            # the app is quitting
         self._on_hold = False           # a dialog is using the replicas
         self.job: QProcess | None = None  # one-shot unison run by such a dialog
         # round bookkeeping, see the transcript at the top of this module
@@ -101,6 +102,7 @@ class SyncEngine(QObject):
         self._round_failed = False
         self._only_skips = False        # the last round's exit 1 is harmless
         self._new_skips = 0
+        self._extras = 0
         self._logged_skips: set[str] = set()
         self._round_skips: set[str] = set()
         self._held_conflicts: list[str] = []
@@ -135,6 +137,8 @@ class SyncEngine(QObject):
         proc.start("unison", args)
 
     def _start_unison(self, watch: bool):
+        if self._closed:
+            return
         if self.process or self._on_hold:
             # a watch asked for now starts when the current work is done
             self.main.log_event(
@@ -171,7 +175,7 @@ class SyncEngine(QObject):
         self._full_scan = True
         self._details_left = 0
         self._summary = ""
-        self._new_skips = 0
+        self._new_skips = self._extras = 0
         self._round_skips = set()
         if not watch:
             self._logged_skips = set()
@@ -302,12 +306,15 @@ class SyncEngine(QObject):
         self._round_open = True
         held = skipped_deletion_path(s)
         conflict = skipped_conflict_path(s)
-        if held is not None and held not in self._held_deletions:
+        one_way = direction(self.profile) != "both"
+        if one_way and held is not None:
+            self._extras += 1  # exists only on the target, which is fine
+        elif held is not None and held not in self._held_deletions:
             self._held_deletions.append(held)
         elif conflict is not None and conflict not in self._held_conflicts:
             self._held_conflicts.append(conflict)
         self._round_skips.add(s)
-        if s not in self._logged_skips:
+        if s not in self._logged_skips and not (one_way and held is not None):
             self._logged_skips.add(s)
             self._new_skips += 1
             if self._new_skips <= _MAX_SKIP_LINES:
@@ -400,19 +407,28 @@ class SyncEngine(QObject):
             self.main.log_event(
                 self.view.display_name(), "warn",
                 f"⚠ … and {new - _MAX_SKIP_LINES} more like these")
+        extras, self._extras = self._extras, 0
+        if extras:  # not worth the "partial sync" warning
+            line = line.replace(f"{extras} skipped", "0 skipped")
+            if self._full_scan and not self._poll_fallback:
+                target = ("this computer" if direction(self.profile) == "to_local"
+                          else self.profile["host"])
+                self.main.log_event(
+                    self.view.display_name(), "info",
+                    f"Left alone: {extras} item{'s' if extras != 1 else ''} "
+                    f"found only on {target}")
         counts = summary_counts(line)
         # a watch round that moved nothing and only met known skips is no news
         if counts and (counts[0] or counts[2] or new or not self._last_watch):
             self._emit(line)
 
-    def forget_history(self):
-        """The pair points somewhere else now."""
+    def forget_pending(self):
+        """The pair was edited: decisions still open no longer apply. What is
+        still true of them comes back with the next full scan."""
         self._pending_deletions = set()
         self._prompted_deletions = set()
         self.conflicts = set()
         self._poll_fallback = False
-        self.profile.pop("last_sync", None)
-        self._last_sync_saved = 0.0
         self.view.on_pending_changed()
 
     def deletions_handled(self, rels: list[str]):
@@ -466,6 +482,11 @@ class SyncEngine(QObject):
         if proc and not proc.waitForFinished(ms):
             proc.kill()
             proc.waitForFinished(1000)
+
+    def shutdown(self):
+        """stop(), and never start again."""
+        self._closed = True
+        self.stop()
 
     def is_busy(self) -> bool:
         return self.process is not None or self._on_hold

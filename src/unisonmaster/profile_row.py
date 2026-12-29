@@ -7,7 +7,6 @@ import os
 import shlex
 import subprocess
 from contextlib import contextmanager
-from html import escape
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QProcess, Qt, QUrl
@@ -21,25 +20,36 @@ from .conflicts import ConflictsDialog
 from .deletion_guard import DeletionsDialog, offer_wipe_recovery
 from .dialogs import IgnoresDialog, ProfileDialog
 from .icons import STATE_COLORS, STATE_ICONS, icon
-from .log_model import short_path
+from .log_model import DIRECTION_ARROWS, short_path
+from .pair_check import GIT_WORKTREES, find_git_repos, git_summary
 from .status_text import state_label
 from .sync_engine import SyncEngine
-from .unison_cmd import build_argv, roots
+from .unison_cmd import DIRECTIONS, build_argv, direction, preflight, roots
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
 
 
 class ElidedLabel(QLabel):
-    """QLabel that middle-elides its text to the available width."""
+    """QLabel that shortens its text (in the middle, as suits paths) to the
+    available width."""
 
-    def __init__(self):
+    def __init__(self, mode=Qt.TextElideMode.ElideMiddle):
         super().__init__()
+        self._mode = mode
         self._full = ""
         self.setMinimumWidth(50)
+        self.setTextFormat(Qt.TextFormat.PlainText)  # shows file names
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        # what the whole text needs, or a label once shortened never grows back
+        hint.setWidth(self.fontMetrics().horizontalAdvance(self._full) + 6)
+        return hint
 
     def setFullText(self, text: str):
         self._full = text
+        self.updateGeometry()
         self._elide()
 
     def full_text(self) -> str:
@@ -52,7 +62,7 @@ class ElidedLabel(QLabel):
     def _elide(self):
         width = max(self.width() - 4, 50)
         self.setText(self.fontMetrics().elidedText(
-            self._full, Qt.TextElideMode.ElideMiddle, width))
+            self._full, self._mode, width))
 
 
 class ProfileRow(QFrame):
@@ -66,22 +76,24 @@ class ProfileRow(QFrame):
         self.profile = profile
         self.engine = SyncEngine(self, main, profile)
         self._deletions_dlg: DeletionsDialog | None = None
+        self._git_checked = False
         self.setObjectName("card")
 
-        self.local_label = QLabel()
+        self.local_label = ElidedLabel(Qt.TextElideMode.ElideRight)
+        self.local_label.setObjectName("pairname")
         self.remote_label = QLabel()
         self.remote_label.setObjectName("subtle")
         self.remote_label.setWordWrap(True)
-        self._refresh_label()
 
         self.status = QLabel()
-        self.state_label = QLabel()
+        self.state_label = ElidedLabel(Qt.TextElideMode.ElideRight)
         self.state_label.setObjectName("subtle")
 
         self.ignores_btn = self._icon_button("filter", "Ignore patterns")
         self.conflicts_btn = self._icon_button(
             "merge", "Inspect files changed on both sides and pick a direction")
         self.edit_btn = self._icon_button("edit", "Edit this pair")
+        self._refresh_label()
 
         self.sync_btn = QPushButton(icon("sync", "#ffffff"), "Sync")
         self.sync_btn.setObjectName("accent")
@@ -121,7 +133,7 @@ class ProfileRow(QFrame):
         header.addWidget(self.select_box)
         header.addWidget(self.status)
         header.addWidget(self.local_label)
-        header.addStretch()
+        header.addStretch(1)
         header.addWidget(self.state_label)
         header.addSpacing(6)
         for b in (self.ignores_btn, self.conflicts_btn, self.edit_btn):
@@ -206,6 +218,9 @@ class ProfileRow(QFrame):
         command has no password handling either), and in watch mode the
         real run also appends -repeat watch|<secs>, which this one-shot
         command does not."""
+        if direction(self.profile) not in DIRECTIONS:
+            self.main.log(f"✕ {preflight(self.profile)}", level="error")
+            return
         argv = build_argv(self.profile, watch=False, poll_fallback=False)
         QApplication.clipboard().setText(shlex.join(["unison"] + argv))
         self.main.log(f"Full unison command for {self.display_name()} copied "
@@ -222,14 +237,23 @@ class ProfileRow(QFrame):
 
     def _refresh_label(self):
         p = self.profile
-        self.local_label.setText(f"<b>{escape(self.display_name())}</b>")
+        self.local_label.setFullText(self.display_name())
+        self.local_label.setToolTip(self.display_name())
+        # in a narrow window the state gives way first: its icon still shows
+        self.local_label.setMinimumWidth(min(self.local_label.sizeHint().width(), 110))
         port = f":{p['port']}" if p["port"] != 22 else ""
+        arrow = DIRECTION_ARROWS.get(direction(p), "?")
         self.remote_label.setText(
-            f"{short_path(p['local'])}  ⇄  {p['host']}{port} {p['remote']}"
+            f"{short_path(p['local'])}  {arrow}  {p['host']}{port} {p['remote']}"
         )
         self.remote_label.setToolTip(
-            f"{p['local']}\n⇄ ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}"
+            f"{p['local']}\n{arrow} ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}"
         )
+        two_way = direction(p) == "both"
+        self.conflicts_btn.setEnabled(two_way)
+        self.conflicts_btn.setToolTip(
+            "Inspect files changed on both sides and pick a direction" if two_way
+            else "A one-way copy has no conflicts: the side it copies from always wins")
 
     # ---------- rendering (called by the engine) ----------
 
@@ -248,13 +272,15 @@ class ProfileRow(QFrame):
         self._render_state_label()
 
     def _render_state_label(self):
-        self.state_label.setText(state_label(
+        text = state_label(
             self._state,
             pct=self.engine._pct,
             poll=self.engine._poll_fallback,
             retry_secs=self.engine._retry_secs,
             last_sync=self.profile.get("last_sync"),
-        ))
+        )
+        self.state_label.setFullText(text)
+        self.state_label.setToolTip(text)
 
     def current_state(self) -> str:
         return self._state
@@ -353,18 +379,23 @@ class ProfileRow(QFrame):
         def change():
             self.profile.clear()
             self.profile.update(new)
-            if roots(old) != roots(new):  # what was pending is about other folders
-                if self._deletions_dlg:
-                    self._deletions_dlg.close()
-                self.engine.forget_history()
+            if self._deletions_dlg:
+                self._deletions_dlg.close()
+            self.engine.forget_pending()
+            if roots(old) != roots(new):
+                self.profile.pop("last_sync", None)
             self.main.persist()
 
         cosmetic = {"name", "autostart", "last_sync"}
-        if any(old.get(k) != new.get(k) for k in (old.keys() | new.keys()) - cosmetic):
+        # absent and empty mean the same
+        before, after = ({"direction": "both", **p} for p in (old, new))
+        if any((before.get(k) or None) != (after.get(k) or None)
+               for k in (before.keys() | after.keys()) - cosmetic):
             with self._paused():
                 change()
         else:
-            change()
+            self.profile.update(new)
+            self.main.persist()
         self._refresh_label()
         self._render_state_label()
         self.main._refresh_pairs()
@@ -386,6 +417,7 @@ class ProfileRow(QFrame):
         if self._blocked():
             return
         dlg = ProfileDialog(self, self.profile)
+        dlg.others = [p for p in self.main.profiles if p is not self.profile]
         if dlg.exec():
             # over the current one: the dialog does not know every key
             self._apply_changes({
@@ -399,7 +431,7 @@ class ProfileRow(QFrame):
         p = self.profile
         extra = "\n\nThe active watch for this folder will be stopped." if self.watch_btn.isChecked() else ""
         answer = QMessageBox.question(
-            self, "Delete synced folder",
+            self, "Remove pair",
             f"Remove this pair from the list?\n\n{p['local']}\n⇄ "
             f"ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}\n\n"
             f"No files are deleted, only the configuration.{extra}",
@@ -442,8 +474,23 @@ class ProfileRow(QFrame):
             self.watch_btn.setChecked(False)
         self.engine.stop()
 
+    def _warn_about_git(self):
+        """Once per session, when a two-way watch starts on Git repositories."""
+        if self._git_checked or direction(self.profile) != "both":
+            return
+        self._git_checked = True
+        if set(GIT_WORKTREES) <= set(self.profile.get("ignores", [])):
+            return
+        repos = find_git_repos(self.profile["local"])
+        if repos:
+            self.main.log(
+                f"[{self.display_name()}] {git_summary(repos)} "
+                "Use Git on one side at a time, and see Ignores for the Git files that "
+                "should stay on one computer.", level="warn")
+
     def toggle_watch(self):
         if self.watch_btn.isChecked():
+            self._warn_about_git()
             self.engine._stopping = False
             self.engine._restart_delay = 5
             self.engine._start_unison(watch=True)

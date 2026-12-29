@@ -6,6 +6,11 @@ STYLE = """
 QWidget { background: #1e2126; color: #e6e9ee; font-size: 13px; }
 QLabel { background: transparent; }
 QLabel#subtle { color: #8b93a1; }
+QLabel#pairname { font-weight: bold; }
+QLabel#banner {
+    background: #3a2a1a; color: #f0a24b; border: 1px solid #6b4a24;
+    border-radius: 6px; padding: 8px 10px;
+}
 QLabel#preview {
     background: #14161a; color: #7ec8ff; border: 1px solid #2b3138;
     border-radius: 6px; padding: 8px 10px;
@@ -17,6 +22,7 @@ QPushButton {
 }
 QPushButton:hover { background: #39414c; }
 QPushButton:pressed { background: #262b31; }
+QPushButton:focus, QCheckBox:focus::indicator { border-color: #7ec8ff; }
 QPushButton:disabled { color: #6b7280; background: #262a30; }
 QPushButton#chip {
     padding: 3px 10px; border-radius: 11px; background: #2a3038; font-size: 12px;
@@ -29,6 +35,11 @@ QListWidget {
 QListWidget::item { padding: 3px 6px; }
 QListWidget::item:selected { background: #2f6feb; }
 QRadioButton { spacing: 8px; background: transparent; }
+QRadioButton::indicator {
+    width: 13px; height: 13px; border: 2px solid #454d58;
+    border-radius: 8px; background: #14161a;
+}
+QRadioButton::indicator:checked { background: #e6e9ee; border-color: #2f6feb; }
 QCheckBox { background: transparent; }
 QCheckBox::indicator {
     width: 17px; height: 17px; border: 1px solid #454d58;
@@ -107,6 +118,14 @@ QMenu::item:selected { background: #2f6feb; }
 QMenu::icon { left: 13px; }
 QMenu::separator { height: 1px; background: #3a414b; margin: 4px 12px; }
 """
+
+
+def fit_height(window) -> None:
+    """Grow a window for its wrapped text; Qt does that only for child widgets."""
+    layout = window.layout()
+    layout.activate()
+    window.resize(window.width(), max(
+        window.height(), layout.totalHeightForWidth(window.width())))
 
 
 def build_style() -> str:

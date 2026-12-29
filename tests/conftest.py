@@ -15,6 +15,15 @@ def qapp():
     yield app
 
 
+@pytest.fixture(autouse=True)
+def _own_config(tmp_path, monkeypatch):
+    """No test may read or write the real configuration."""
+    import unisonmaster.config as config
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path / "config")
+    monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / "config/profiles.json")
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "config/settings.json")
+
+
 # Stands in for ssh: drops the options and runs the "remote" command here,
 # with its own HOME, so real unison client/server runs need no sshd.
 # $FAKE_SSH_FAIL holds a file: while it exists the "server" is unreachable
@@ -77,8 +86,6 @@ class Lab:
 def lab(tmp_path, monkeypatch):
     if not shutil.which("unison"):
         pytest.skip("unison is not installed")
-    import unisonmaster.config as config
-    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
     return Lab(tmp_path, monkeypatch)
 
 

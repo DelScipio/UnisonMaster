@@ -24,6 +24,7 @@ DEFAULT_SETTINGS = {
     "large_file_resume": False,     # -copythreshold → rsync, needs rsync both sides
     "large_file_threshold_mb": 100,
     "deletion_guard": True,         # -nodeletion both roots + confirm dialog
+    "keep_running": False,          # closing the window keeps the app in the tray
 }
 
 _APP_ICON = (
@@ -153,7 +154,8 @@ def _usable_profile(entry) -> dict | None:
     texts = [p[k] for k in ("local", "host", "user", "remote")]
     ok = (all(isinstance(t, str) and t for t in texts)
           and type(p["port"]) is int and 0 < p["port"] < 65536
-          and all(isinstance(p.get(k, ""), str) for k in ("name", "password", "servercmd"))
+          and all(isinstance(p.get(k, ""), str)
+                  for k in ("name", "password", "servercmd", "direction"))
           and isinstance(p["ignores"], list)
           and all(isinstance(i, str) for i in p["ignores"]))
     if not ok:
