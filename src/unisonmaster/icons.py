@@ -62,6 +62,7 @@ ICONS: dict[str, str] = {
     "clock": _svg('<path d="M1 4v6h6"/>'
                   '<path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>'
                   '<path d="M12 8v4l3 2"/>'),
+    "moon": _svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
     "alert": _svg('<circle cx="12" cy="12" r="9"/>'
                   '<line x1="12" y1="8" x2="12" y2="13"/>'
                   '<line x1="12" y1="16.5" x2="12.01" y2="16.5"/>'),
@@ -71,7 +72,7 @@ ICONS: dict[str, str] = {
                  '<line x1="12" y1="17" x2="12.01" y2="17"/>'),
 }
 
-# the card's six states, mapped onto distinct shapes so the state is legible
+# the card's seven states, mapped onto distinct shapes so the state is legible
 # without colour vision and without waiting for a tooltip
 STATE_ICONS = {
     "idle": "idle",
@@ -79,6 +80,7 @@ STATE_ICONS = {
     "running": "sync",
     "watching": "watch",
     "retry": "clock",
+    "offline": "moon",
     "error": "alert",
 }
 
@@ -88,6 +90,7 @@ STATE_COLORS = {
     "running": "#f0a24b",
     "watching": "#2f9e44",
     "retry": "#f0a24b",
+    "offline": "#8b93a1",
     "error": "#ff6b6b",
 }
 

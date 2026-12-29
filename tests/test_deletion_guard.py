@@ -184,6 +184,23 @@ class _StubCheckable:
         return False
 
 
+class StubEngine:
+    def __init__(self):
+        self.held = 0
+
+    def is_busy(self):
+        return False
+
+    def wait_stopped(self):
+        pass
+
+    def hold(self):
+        self.held += 1
+
+    def release(self):
+        self.held -= 1
+
+
 class StubRow(QFrame):
     """Minimal stand-in for ProfileRow: just what DeletionsDialog touches.
     Must be a real QWidget since DeletionsDialog passes it as the QDialog
@@ -195,6 +212,7 @@ class StubRow(QFrame):
         self.main = StubMain()
         self.process = None
         self.watch_btn = _StubCheckable()
+        self.engine = StubEngine()
         self.start_watch_calls = 0
         self.handled: list[list[str]] = []
 
@@ -280,3 +298,65 @@ def test_finish_run_restarts_watch_that_was_paused_for_the_rerun(monkeypatch, di
     _run_jobs(monkeypatch, dlg, [0, 0])
     dlg._run("restore", list(dlg.deletions))
     assert row.start_watch_calls == 1
+
+
+# ---------- with real unison ----------
+
+
+def _held_dialog(lab, wait_until, names):
+    from test_profile_row import StubMain as RowMain
+    from unisonmaster.profile_row import ProfileRow
+
+    for name in (*names, "keep"):
+        (lab.a / name).write_text(name)
+    row = ProfileRow(RowMain(), lab.profile)
+    row.run_sync()
+    wait_until(lambda: row.process is None)
+    for name in names:
+        (lab.b / name).unlink()
+    row.run_sync()
+    wait_until(lambda: row._deletions_dlg is not None)
+    return row, row._deletions_dlg
+
+
+def test_dialog_restores_and_applies_for_real(lab, wait_until):
+    row, dlg = _held_dialog(lab, wait_until, ["back", "gone"])
+    wait_until(lambda: row.process is None)
+    dlg._run("restore", ["back"])
+    assert row.engine.is_busy()  # nothing else may touch the pair meanwhile
+    wait_until(lambda: dlg._proc is None)
+    assert (lab.b / "back").read_text() == "back"
+    dlg._run("apply", ["gone"])
+    wait_until(lambda: not dlg.deletions)
+    assert not (lab.a / "gone").exists()
+    assert (lab.a / ".unison.bak.0.gone").read_text() == "gone"
+    assert not row.engine.is_busy()
+    row.deleteLater()
+
+
+def test_job_that_cannot_start_releases_the_dialog(lab, wait_until, monkeypatch, tmp_path):
+    row, dlg = _held_dialog(lab, wait_until, ["f"])
+    wait_until(lambda: row.process is None)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    dlg._run("apply", ["f"])
+    wait_until(lambda: not row.engine.is_busy())
+    assert "f" in dlg.deletions and all(b.isEnabled() for b in dlg._buttons)
+    row.deleteLater()
+
+
+def test_open_dialog_gains_new_deletions_and_caps_its_cards(dialog, monkeypatch):
+    dlg, _row = dialog
+    monkeypatch.setattr(dg, "MAX_CARDS", 4)
+    dlg.add_deletions({f"n{i}": "local" for i in range(5)})
+    assert len(dlg.deletions) == 8 and len(dlg._widgets) == 4
+    assert "4 more" in dlg.more_label.text()
+
+
+def test_accepting_a_wipe_leaves_hidden_copies(lab):
+    for name in ("f", "g"):
+        (lab.a / name).write_text(name)
+    lab.run(uc.build_argv(lab.profile))
+    for name in ("f", "g"):
+        (lab.a / name).unlink()
+    assert lab.run(dg.wipe_delete_all_args(lab.profile))[0] == 0
+    assert lab.tree(lab.b) == {".unison.bak.0.f": "f", ".unison.bak.0.g": "g"}

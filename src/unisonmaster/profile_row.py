@@ -6,6 +6,7 @@ dialogs the engine asks for."""
 import os
 import shlex
 import subprocess
+from contextlib import contextmanager
 from html import escape
 from typing import TYPE_CHECKING
 
@@ -23,7 +24,7 @@ from .icons import STATE_COLORS, STATE_ICONS, icon
 from .log_model import short_path
 from .status_text import state_label
 from .sync_engine import SyncEngine
-from .unison_cmd import build_argv
+from .unison_cmd import build_argv, roots
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -98,11 +99,17 @@ class ProfileRow(QFrame):
             "Deletions held back by the deletion guard — click to review")
         self.pending_btn.hide()
         self.pending_btn.clicked.connect(self._open_deletions_dialog)
+        self.conflict_btn = QPushButton()
+        self.conflict_btn.setToolTip(
+            "Files changed on both sides: nothing is copied until you pick a "
+            "version — click to review")
+        self.conflict_btn.hide()
+        self.conflict_btn.clicked.connect(self.manage_conflicts)
 
         self.ignores_btn.clicked.connect(self.edit_ignores)
         self.conflicts_btn.clicked.connect(self.manage_conflicts)
         self.edit_btn.clicked.connect(self.edit_profile)
-        self.sync_btn.clicked.connect(self.run_sync)
+        self.sync_btn.clicked.connect(self._sync_clicked)
         self.watch_btn.clicked.connect(self.toggle_watch)
 
         self.select_box = QCheckBox()
@@ -126,6 +133,7 @@ class ProfileRow(QFrame):
 
         pending_row = QHBoxLayout()
         pending_row.addWidget(self.pending_btn)
+        pending_row.addWidget(self.conflict_btn)
         pending_row.addStretch()
 
         self.progress_bar = QProgressBar()
@@ -229,6 +237,7 @@ class ProfileRow(QFrame):
         tips = {"idle": "Idle", "connect": "Connecting…", "running": "Syncing…",
                 "watching": "Watching for changes",
                 "retry": "Connection lost — retrying",
+                "offline": f"{self.profile['host']} is off or out of reach",
                 "error": "Last attempt failed"}
         self._state = state
         color = STATE_COLORS[state]
@@ -278,6 +287,9 @@ class ProfileRow(QFrame):
             self.pending_btn.show()
         else:
             self.pending_btn.hide()
+        n = len(self.engine.conflicts)
+        self.conflict_btn.setText(f"⚠ {n} conflict{'s' if n != 1 else ''} to settle")
+        self.conflict_btn.setVisible(n > 0)
 
     # ---------- watch/sync toggles (called by the engine) ----------
 
@@ -288,7 +300,11 @@ class ProfileRow(QFrame):
         self.watch_btn.setChecked(on)
 
     def set_sync_enabled(self, enabled: bool):
-        self.sync_btn.setEnabled(enabled)
+        """Off while unison runs; a one-shot sync offers Stop instead."""
+        stop = not enabled and not self.engine._last_watch
+        self.sync_btn.setEnabled(enabled or stop)
+        self.sync_btn.setText("Stop" if stop else "Sync")
+        self.sync_btn.setToolTip("Stop this sync; the next one carries on" if stop else "")
 
     # ---------- dialogs the engine asks for ----------
 
@@ -298,42 +314,88 @@ class ProfileRow(QFrame):
     def request_hostkey_fix(self):
         self._offer_hostkey_fix()
 
-    def request_wipe_recovery(self):
-        offer_wipe_recovery(self)
+    def request_wipe_recovery(self, resume_watch: bool):
+        offer_wipe_recovery(self, resume_watch)
 
     # ---------- actions ----------
 
-    def edit_ignores(self):
-        dlg = IgnoresDialog(self, self.profile.get("ignores", []), self.profile["local"])
-        if dlg.exec():
-            self.profile["ignores"] = dlg.ignores()
-            self.main.persist()
+    def _blocked(self) -> bool:
+        """True (after telling the user) while a one-shot sync or a dialog's
+        own run is using this pair. A watch does not block: see _paused."""
+        if not self.engine.is_busy() or (
+                self.watch_btn.isChecked() and not self.engine._on_hold):
+            return False
+        QMessageBox.information(
+            self, "Pair in use",
+            "This pair is syncing right now. Wait until it is done, or stop it first.")
+        return True
 
-    def manage_conflicts(self):
-        if self.process:
-            QMessageBox.information(
-                self, "Sync in progress",
-                "Stop the sync/watch for this pair before managing conflicts.\n"
-                "Unison locks the replicas while it is running.",
-            )
-            return
-        ConflictsDialog(self).exec()
+    @contextmanager
+    def _paused(self):
+        """Take unison off this pair, putting an active watch back after."""
+        watching = self.watch_btn.isChecked()
+        if watching:
+            self.stop_watch()
+            self.engine.wait_stopped()
+        self.engine.hold()
+        try:
+            yield
+        finally:
+            self.engine.release()
+            if watching:
+                self.start_watch()
 
-    def edit_profile(self):
-        dlg = ProfileDialog(self, self.profile)
-        if dlg.exec():
-            new = dlg.profile()
-            new["ignores"] = self.profile.get("ignores", [])
-            if "last_sync" in self.profile:
-                new["last_sync"] = self.profile["last_sync"]
+    def _apply_changes(self, new: dict):
+        """Switch to an edited profile. A running unison keeps the settings it
+        was started with, so an active watch is restarted."""
+        old = dict(self.profile)
+
+        def change():
             self.profile.clear()
             self.profile.update(new)
+            if roots(old) != roots(new):  # what was pending is about other folders
+                if self._deletions_dlg:
+                    self._deletions_dlg.close()
+                self.engine.forget_history()
             self.main.persist()
-            self._refresh_label()
-            self._render_state_label()
-            self.main._refresh_pairs()
+
+        cosmetic = {"name", "autostart", "last_sync"}
+        if any(old.get(k) != new.get(k) for k in (old.keys() | new.keys()) - cosmetic):
+            with self._paused():
+                change()
+        else:
+            change()
+        self._refresh_label()
+        self._render_state_label()
+        self.main._refresh_pairs()
+
+    def edit_ignores(self):
+        if self._blocked():
+            return
+        dlg = IgnoresDialog(self, self.profile.get("ignores", []), self.profile["local"])
+        if dlg.exec():
+            self._apply_changes({**self.profile, "ignores": dlg.ignores()})
+
+    def manage_conflicts(self):
+        if self._blocked():
+            return
+        with self._paused():
+            ConflictsDialog(self).exec()
+
+    def edit_profile(self):
+        if self._blocked():
+            return
+        dlg = ProfileDialog(self, self.profile)
+        if dlg.exec():
+            # over the current one: the dialog does not know every key
+            self._apply_changes({
+                **self.profile, **dlg.profile(),
+                "ignores": self.profile.get("ignores", []),
+            })
 
     def delete_profile(self):
+        if self._blocked():
+            return
         p = self.profile
         extra = "\n\nThe active watch for this folder will be stopped." if self.watch_btn.isChecked() else ""
         answer = QMessageBox.question(
@@ -346,17 +408,23 @@ class ProfileRow(QFrame):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        if self.process:
-            self.watch_btn.setChecked(False)
-            self.stop()
+        # also cancels a pending retry, which would outlive the card
+        self.stop_watch()
+        self.engine.wait_stopped()
         self.main.remove_row(self)
+
+    def _sync_clicked(self):
+        if self.process:
+            self.stop()
+        else:
+            self.run_sync()
 
     def run_sync(self):
         self.engine._start_unison(watch=False)
 
     def start_sync(self):
         """Quiet sync for batch actions: skips if a process is already running."""
-        if self.engine.process:
+        if self.engine.is_busy():
             self.main.log(f"[{self.display_name()}] skipped: a process is already running.")
             return
         self.engine._start_unison(watch=False)
@@ -365,9 +433,6 @@ class ProfileRow(QFrame):
         """Enable watch for batch actions, as if the button were clicked."""
         if self.watch_btn.isChecked():
             self.main.log(f"[{self.display_name()}] already watching.")
-            return
-        if self.engine.process:
-            self.main.log(f"[{self.display_name()}] skipped: a process is already running.")
             return
         self.watch_btn.setChecked(True)
         self.toggle_watch()
@@ -394,6 +459,7 @@ class ProfileRow(QFrame):
         if not self.engine._pending_deletions:
             return
         if self._deletions_dlg is not None:
+            self._deletions_dlg.add_deletions(dict(self.engine._pending_deletions))
             self._deletions_dlg.raise_()
             self._deletions_dlg.activateWindow()
             return
@@ -452,6 +518,7 @@ class ProfileRow(QFrame):
             return
         self.main.log(f"Old key for {spec} removed from known_hosts.")
         if clicked is retry_btn:
-            self.engine._start_unison(watch=self.engine._last_watch)
             if self.engine._last_watch:
-                self.watch_btn.setChecked(True)
+                self.start_watch()
+            else:
+                self.run_sync()

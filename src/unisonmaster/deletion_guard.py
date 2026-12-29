@@ -8,19 +8,24 @@ completely emptied makes unison abort (exit 3, confirmbigdel) before planning
 anything.  Verified with unison 2.54.0.
 """
 
+import codecs
 import os
+import re
 from html import escape
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from .log_model import skipped_deletion_path  # re-exported: callers import it from here
+from .log_model import classify, skipped_deletion_path  # re-exported: callers import it from here
 from .unison_cmd import backup_args, cleanup_wrapper, common_args, prepare_unison_process, roots
 
 _WIPE_SNIPPET = "has been completely emptied"
+
+# more cards than this are slow to build and nobody reads them one by one
+MAX_CARDS = 200
 
 
 def parse_skipped_deletions(text: str) -> list[str]:
@@ -105,14 +110,22 @@ def wipe_delete_all_args(profile: dict) -> list[str]:
 def resolution_jobs(
     profile: dict, deletions: dict[str, str], action: str, rels: list[str]
 ) -> list[list[str]]:
-    """Unison invocations resolving rels: one run for 'apply', one run per
-    surviving side for 'restore' (-force must name a single root)."""
+    """Unison invocations resolving rels: 'restore' needs one per surviving
+    side (-force must name a single root), and very long lists are split."""
     if action == "apply":
-        return [apply_deletion_args(profile, rels)]
+        return [apply_deletion_args(profile, some) for some in path_batches(rels)]
     by_dir: dict[str, list[str]] = {}
     for rel in rels:
         by_dir.setdefault(deletions[rel], []).append(rel)
-    return [restore_args(profile, d, rs) for d, rs in by_dir.items()]
+    return [restore_args(profile, d, some)
+            for d, rs in by_dir.items() for some in path_batches(rs)]
+
+
+def path_batches(rels: list[str]) -> list[list[str]]:
+    """rels split so that each batch fits on a command line (the kernel
+    allows about 2 MB) and shows progress: unison handles only some 60 -path
+    arguments a second."""
+    return [rels[i:i + 500] for i in range(0, len(rels), 500)]
 
 
 def _paths_of(args: list[str]) -> list[str]:
@@ -123,21 +136,47 @@ def _paths_of(args: list[str]) -> list[str]:
 
 
 def run_unison_job(parent, profile: dict, main, args: list[str], on_done):
-    """One-shot unison QProcess with the usual env/sshcmd wrapper; logs the
-    merged output and calls on_done(exit_code)."""
+    """One-shot unison QProcess with the usual env/sshcmd wrapper; logs what
+    it did and calls on_done(exit_code), -1 if it could not even start."""
     proc, wrapper, extra = prepare_unison_process(parent, profile)
-    proc.readyReadStandardOutput.connect(
-        lambda: main.log(
-            bytes(proc.readAllStandardOutput()).decode(errors="replace"), raw=True))
+    pair = profile.get("name") or os.path.basename(profile["local"].rstrip("/"))
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    rest = ""
+
+    def _output():
+        nonlocal rest
+        *lines, rest = re.split(
+            r"[\r\n]+", rest + decoder.decode(bytes(proc.readAllStandardOutput())))
+        for line in lines:
+            result = classify(line)
+            if result:
+                main.log_event(pair, *result)
 
     def _finished(code: int, _status):
         cleanup_wrapper(wrapper)
         proc.deleteLater()
         on_done(code)
 
+    def _error(error):
+        if error == QProcess.ProcessError.FailedToStart:  # finished never comes
+            main.log_event(pair, "error", f"✕ Could not run unison: {proc.errorString()}")
+            # later: this can fire inside start(), before the caller has proc
+            QTimer.singleShot(0, lambda: _finished(-1, None))
+
+    proc.readyReadStandardOutput.connect(_output)
     proc.finished.connect(_finished)
+    proc.errorOccurred.connect(_error)
     proc.start("unison", args + extra)
     return proc
+
+
+def stop_job(proc: QProcess | None):
+    """End a one-shot unison, giving it time to remove its partial copies."""
+    if proc and proc.state() != QProcess.ProcessState.NotRunning:
+        proc.terminate()
+        if not proc.waitForFinished(10_000):
+            proc.kill()
+            proc.waitForFinished(1000)
 
 
 class DeletionsDialog(QDialog):
@@ -172,7 +211,7 @@ class DeletionsDialog(QDialog):
         apply_all = QPushButton("Apply all deletions")
         apply_all.setObjectName("danger")
         apply_all.setToolTip("Delete these items on the surviving side too")
-        apply_all.clicked.connect(lambda: self._run("apply", list(self.deletions)))
+        apply_all.clicked.connect(self._apply_all)
         restore_all = QPushButton("Restore all")
         restore_all.setToolTip("Copy every held item back from the side that still has it")
         restore_all.clicked.connect(lambda: self._run("restore", list(self.deletions)))
@@ -187,6 +226,9 @@ class DeletionsDialog(QDialog):
         self.list_layout = QVBoxLayout()
         self.list_layout.setSpacing(8)
         self.list_layout.setContentsMargins(4, 4, 4, 4)
+        self.more_label = QLabel()
+        self.more_label.setObjectName("subtle")
+        self.list_layout.addWidget(self.more_label)
         self.list_layout.addStretch()
         container = QWidget()
         container.setLayout(self.list_layout)
@@ -212,11 +254,28 @@ class DeletionsDialog(QDialog):
         layout.addWidget(note)
         layout.addWidget(buttons)
 
-        for rel in self.deletions:
-            self._add_card(rel)
+        self._fill_cards()
         self._refresh_info()
 
     # ---------- cards ----------
+
+    def add_deletions(self, deletions: dict[str, str]):
+        """Deletions held back since the dialog was opened."""
+        self.deletions.update(deletions)
+        self._fill_cards()
+        if not self._proc:
+            self._refresh_info()
+
+    def _fill_cards(self):
+        for rel in self.deletions:
+            if len(self._widgets) >= MAX_CARDS:
+                break
+            if rel not in self._widgets:
+                self._add_card(rel)
+        hidden = len(self.deletions) - len(self._widgets)
+        self.more_label.setText(
+            f"… and {hidden} more. The buttons above act on all of them.")
+        self.more_label.setVisible(hidden > 0)
 
     def _add_card(self, rel: str):
         frame = QFrame()
@@ -244,7 +303,7 @@ class DeletionsDialog(QDialog):
         hbox.addWidget(apply_btn)
 
         self._widgets[rel] = frame
-        self.list_layout.insertWidget(self.list_layout.count() - 1, frame)
+        self.list_layout.insertWidget(self.list_layout.count() - 2, frame)
 
     def _refresh_info(self):
         n = len(self.deletions)
@@ -256,13 +315,33 @@ class DeletionsDialog(QDialog):
 
     # ---------- resolution ----------
 
+    def _apply_all(self):
+        n = len(self.deletions)
+        if QMessageBox.warning(
+            self, "Apply all deletions?",
+            f"Delete {n} item{'s' if n != 1 else ''} from the side that still has "
+            "them?\n\nEach one is kept there as a hidden .unison.bak.* copy.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) == QMessageBox.StandardButton.Yes:
+            self._run("apply", list(self.deletions))
+
     def _run(self, action: str, rels: list[str]):
         if self._proc or not rels:
             return
-        # unison locks the replicas: pause an active watch for the rerun
-        self._was_watching = self.row.watch_btn.isChecked()
-        if self._was_watching or self.row.process:
+        watching = self.row.watch_btn.isChecked()
+        if self.row.engine.is_busy() and not watching:
+            QMessageBox.information(
+                self, "Sync in progress",
+                "This pair is syncing right now. Try again when it is done.")
+            return
+        # two unisons on the same replicas collide: pause an active watch
+        # and keep everything else off the pair for the rerun
+        self._was_watching = watching
+        if watching:
             self.row.stop_watch()
+            self.row.engine.wait_stopped()
+        self.row.engine.hold()
         jobs = resolution_jobs(self.profile, self.deletions, action, rels)
         # pair each job's args back up with the rels it resolves: 'apply' is
         # one job for every rel, 'restore' is one job per surviving side —
@@ -306,6 +385,8 @@ class DeletionsDialog(QDialog):
             self.deletions.pop(rel, None)
             frame = self._widgets.pop(rel, None)
             if frame:
+                gone = frame.findChildren(QPushButton)
+                self._buttons = [b for b in self._buttons if b not in gone]
                 self.list_layout.removeWidget(frame)
                 frame.deleteLater()
         self.row.deletions_handled(rels)
@@ -315,8 +396,10 @@ class DeletionsDialog(QDialog):
         self._next_job(code, done_rels)
 
     def _finish_run(self):
+        self._fill_cards()
         self._refresh_info()
         self._set_buttons_enabled(True)
+        self.row.engine.release()
         if self._was_watching:
             self._was_watching = False
             self.row.start_watch()
@@ -326,14 +409,10 @@ class DeletionsDialog(QDialog):
     # ---------- lifecycle ----------
 
     def done(self, result: int):
-        if self._proc and self._proc.state() != QProcess.ProcessState.NotRunning:
-            # kill + waitForFinished pumps the finished signal synchronously,
-            # so _job_done -> _next_job -> _finish_run normally restarts a
-            # watch paused by _run; the fallback below covers the timeout
-            # path, where that cascade never ran (start_watch no-ops if the
-            # cascade already restarted it)
-            self._proc.kill()
-            self._proc.waitForFinished(1000)
+        # stopping it pumps the finished signal synchronously, so _job_done ->
+        # _next_job -> _finish_run normally restarts a watch paused by _run;
+        # the fallback below covers a process that would not go away
+        stop_job(self._proc)
         if self._was_watching:
             self._was_watching = False
             self.row.start_watch()
@@ -359,7 +438,7 @@ def wipe_recovery_plan(profile: dict, local_empty: bool) -> tuple[str, str, list
     return wiped, survivor, wipe_recovery_args(profile, survivor, wiped_root)
 
 
-def offer_wipe_recovery(row):
+def offer_wipe_recovery(row, resume_watch: bool = False):
     """confirmbigdel aborted the sync: one replica root was completely
     emptied.  Figure out which side survived and let the user re-populate
     the emptied one, accept the wipe, or walk away."""
@@ -368,46 +447,55 @@ def offer_wipe_recovery(row):
         local_empty = not any(os.scandir(p["local"]))
     except OSError:
         local_empty = True
-    wiped, survivor, restore_args = wipe_recovery_plan(p, local_empty)
+    _wiped, _survivor, restore_args = wipe_recovery_plan(p, local_empty)
 
+    here = "this computer"
+    there = p["host"]
+    lost, alive = (here, there) if local_empty else (there, here)
     box = QMessageBox(row)
     box.setIcon(QMessageBox.Icon.Warning)
-    box.setWindowTitle("Replica emptied — sync aborted")
+    box.setWindowTitle("One side is empty — sync stopped")
     box.setText(
-        f"The <b>{wiped}</b> side of <b>{row.display_name()}</b> looks "
-        "completely emptied. Unison aborted before touching anything."
+        f"The folder of <b>{escape(row.display_name())}</b> on <b>{escape(lost)}</b> is "
+        f"empty, but the one on <b>{escape(alive)}</b> still has files."
     )
     box.setInformativeText(
-        "This usually means the folder was deleted, a mount failed, or a "
-        "container/volume was recreated. Nothing has been synced.\n\n"
-        "You can copy everything back from the surviving side, accept the "
-        "wipe and empty the other side too, or do nothing for now."
+        "Usually the folder was deleted, a drive is not mounted, or a "
+        "container was recreated. Nothing has been changed.\n\n"
+        f"“Copy everything back” refills {lost} from {alive}. If a drive is just "
+        "not mounted, cancel, mount it, and sync again."
     )
-    restore_btn = box.addButton("Restore everything", QMessageBox.ButtonRole.AcceptRole)
-    delete_btn = box.addButton("Delete everything here too", QMessageBox.ButtonRole.DestructiveRole)
-    box.addButton(QMessageBox.StandardButton.Cancel)
-    box.setDefaultButton(restore_btn)
+    restore_btn = box.addButton("Copy everything back", QMessageBox.ButtonRole.AcceptRole)
+    delete_btn = box.addButton(f"Empty {alive} too…", QMessageBox.ButtonRole.DestructiveRole)
+    cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(cancel_btn)
     box.exec()
     clicked = box.clickedButton()
     if clicked is restore_btn:
         args = restore_args
-        row.main.log(f"[{row.display_name()}] restoring the {wiped} replica from {survivor}.")
+        row.main.log(f"[{row.display_name()}] copying everything back to {lost} from {alive}.")
     elif clicked is delete_btn:
-        confirm = QMessageBox(row)
-        confirm.setIcon(QMessageBox.Icon.Critical)
-        confirm.setWindowTitle("Delete everything on the other side?")
-        confirm.setText("This permanently deletes all files on the surviving side.")
-        confirm.setInformativeText("Backups are kept for overwritten files, but a whole-replica delete cannot be fully undone. Type-delete is final.")
-        confirm.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
-        confirm.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        if confirm.exec() != QMessageBox.StandardButton.Yes:
+        if QMessageBox.critical(
+            row, "Delete every file?",
+            f"Delete ALL files of “{row.display_name()}” on {alive}?\n\n"
+            f"{p['local'] if alive == here else p['remote']}\n\n"
+            "The files are only renamed to hidden .unison.bak.* copies in that same "
+            "folder, so do not empty it by hand if you may still need them.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) != QMessageBox.StandardButton.Yes:
             return
         args = wipe_delete_all_args(p)
-        row.main.log(f"[{row.display_name()}] accepting the wipe: emptying the other side.")
+        row.main.log(f"[{row.display_name()}] accepting the wipe: emptying {alive}.")
     else:
+        return
+    if row.engine.is_busy():
+        row.main.log(f"[{row.display_name()}] is busy; nothing was changed.", level="warn")
         return
 
     def _done(code: int):
+        row.engine.job = None
+        row.engine.release()
         if code == 0:
             ok, level = "finished", "info"
         elif code == 1:
@@ -418,5 +506,8 @@ def offer_wipe_recovery(row):
         else:
             ok, level = f"failed (code {code})", "error"
         row.main.log(f"[{row.display_name()}] wipe recovery {ok}.", level=level)
+        if resume_watch and code in (0, 1):
+            row.start_watch()
 
-    run_unison_job(row, p, row.main, args, _done)
+    row.engine.hold()
+    row.engine.job = run_unison_job(row, p, row.main, args, _done)

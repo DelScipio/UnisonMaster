@@ -18,12 +18,26 @@ every UI/dialog side-effect:
     on_pending_changed()            rebuild the deletion badge
     request_deletions_prompt()      open the held-deletions dialog
     request_hostkey_fix()           offer the known_hosts cleanup
-    request_wipe_recovery()         offer emptied-replica recovery
+    request_wipe_recovery(resume_watch)  offer emptied-replica recovery
 
 Logging, status-bar progress, and profile persistence go straight to `main`
 (log / report_progress / persist), exactly as ProfileRow did.
+
+What unison 2.54 prints for one round, in order (a watch repeats it):
+
+    Looking for changes
+      Waiting for changes from server      <- the other side is still scanning
+    Reconciling changes
+    [BGN]/[END] lines and % progress       <- only if there is work
+    Synchronization complete at …  (N items transferred, M skipped, K failed)
+      skipped: … / failed: …               <- M + K lines
+    or, instead of the last two:  Nothing to do: …
+
+An idle `-repeat watch` then prints nothing at all until something changes,
+so a round has to be evaluated on its own last line, not on the next one.
 """
 
+import codecs
 import re
 import time
 
@@ -33,33 +47,21 @@ from .config import POLL_INTERVAL_SEC, load_settings
 from .deletion_guard import (
     deletion_direction, is_replica_wipe, skipped_deletion_path,
 )
-from .log_model import classify, command_summary
+from .log_model import (
+    FIRST_SYNC, SPINNER_RE, classify, command_summary, fatal_reason, is_detail,
+    offline_reason, progress_of, skipped_conflict_path, summary_counts,
+)
 from .status_text import transfer_activity
 from .unison_cmd import (
-    build_argv, cleanup_wrapper, prepare_unison_process,
+    build_argv, cleanup_wrapper, preflight, prepare_unison_process,
 )
 
-# transfer progress lines rewritten in place by unison, e.g.
-#   5% 0/1 (139 MiB of 2.38 GiB) 2.4 MiB/s 00:13:30 ETA
-_PROGRESS_RE = re.compile(r"^\s*(\d{1,3})%\s+(.*\bETA)\s*$")
+# unison removes its partial copies when asked to stop; killing it leaves
+# .unison.*.unison.tmp folders behind, so give it time
+STOP_GRACE_MS = 15_000
 
-# scan spinner rewritten in place during "Looking for changes", e.g.
-#   \ GammaSegmenter/RawSets/_consumed/bs80k_wholebody/headANT/1909.jpg
-_SPINNER_RE = re.compile(r"^[\\|/-] ")
-
-# chatter hidden from the log so only per-file lines and results remain
-_NOISE_SNIPPETS = (
-    "Contacting server",
-    "Looking for changes",
-    "Waiting for changes from server",
-    "Reconciling changes",
-    "Propagating updates",
-    "started propagating changes",
-    "finished propagating changes",
-    "Saving synchronizer state",
-    "Sleeping for",
-    "[BGN]",
-)
+# skipped items logged per round; the badges and dialogs list them all
+_MAX_SKIP_LINES = 20
 
 
 class SyncEngine(QObject):
@@ -74,8 +76,10 @@ class SyncEngine(QObject):
         self._askpass_file: str | None = None
         self._output_tail = ""
         self._line_buf = ""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._last_watch = False
         self._stopping = False          # the user stopped the watch on purpose
+        self._asked_to_stop = False     # stop() was called on this very process
         self._poll_fallback = False     # no remote fsmonitor: periodic polling
         self._restart_delay = 5         # auto-restart backoff (seconds)
         self._start_time = 0.0
@@ -84,6 +88,23 @@ class SyncEngine(QObject):
         self._activity_file: str | None = None  # last per-file action line
         self._retry_secs = 0            # delay shown by the retry label
         self._last_sync_saved = 0.0     # last_sync value most recently persisted to disk
+        self._connected = False         # this run got through to the server
+        self._offline = False           # server unreachable, retrying quietly
+        self._held_log: list[tuple[str, str]] = []  # see _emit
+        self._on_hold = False           # a dialog is using the replicas
+        self.job: QProcess | None = None  # one-shot unison run by such a dialog
+        # round bookkeeping, see the transcript at the top of this module
+        self._round_open = False        # something happened since the last evaluation
+        self._full_scan = True          # this round lists everything pending
+        self._details_left = 0          # skipped:/failed: lines still to come
+        self._summary = ""              # summary line, logged after its details
+        self._round_failed = False
+        self._only_skips = False        # the last round's exit 1 is harmless
+        self._new_skips = 0
+        self._logged_skips: set[str] = set()
+        self._round_skips: set[str] = set()
+        self._held_conflicts: list[str] = []
+        self.conflicts: set[str] = set()
         # deletion guard: skipped paths seen this round / currently pending /
         # already shown to the user (auto-open only on NEW entries)
         self._held_deletions: list[str] = []
@@ -96,6 +117,17 @@ class SyncEngine(QObject):
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(self._restart_watch)
 
+        self._kill_timer = QTimer(self)
+        self._kill_timer.setSingleShot(True)
+        self._kill_timer.timeout.connect(lambda: self.process and self.process.kill())
+
+        # a big tree is scanned for minutes in which unison may print nothing:
+        # a running clock shows it is alive
+        self._scan_text = ""
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setInterval(1000)
+        self._scan_timer.timeout.connect(self._show_scan_time)
+
     # ---------- unison ----------
 
     def _start_process(self, proc: QProcess, args: list[str]):
@@ -103,17 +135,26 @@ class SyncEngine(QObject):
         proc.start("unison", args)
 
     def _start_unison(self, watch: bool):
-        if self.process:
+        if self.process or self._on_hold:
+            # a watch asked for now starts when the current work is done
             self.main.log_event(
-                self.view.display_name(), "warn", "A process is already running.")
-            self.view.set_watch_on(watch)
+                self.view.display_name(), "warn",
+                "This pair is busy; the watch starts when it is done." if watch
+                else "This pair is busy; try again when it is done.")
             return
-
-        proc, wrapper, extra = prepare_unison_process(self, self.profile)
-        args = build_argv(
-            self.profile, watch=watch, poll_fallback=self._poll_fallback
-        ) + extra
-        self._askpass_file = wrapper
+        try:
+            problem = preflight(self.profile)
+            if not problem:
+                args = build_argv(
+                    self.profile, watch=watch, poll_fallback=self._poll_fallback)
+                proc, self._askpass_file, extra = prepare_unison_process(
+                    self, self.profile)
+                args = args + extra
+        except OSError as exc:  # no room or permission for the ssh helper files
+            problem = str(exc)
+        if problem:
+            self._fail(problem)
+            return
 
         proc.readyReadStandardOutput.connect(lambda: self._on_output(proc))
         proc.finished.connect(self._on_finished)
@@ -121,24 +162,40 @@ class SyncEngine(QObject):
 
         self._output_tail = ""
         self._line_buf = ""
+        self._decoder.reset()
         self._held_deletions = []
+        self._held_conflicts = []
+        self._held_log = []
+        self._connected = False
+        self._round_open = False
+        self._full_scan = True
+        self._details_left = 0
+        self._summary = ""
+        self._new_skips = 0
+        self._round_skips = set()
+        if not watch:
+            self._logged_skips = set()
         self._last_watch = watch
+        self._stopping = self._asked_to_stop = False
         self._start_time = time.monotonic()
         self._round_start_time = self._start_time
         self._pct = None
         self.process = proc
-        self.view._set_status("connect")
         self.view.set_sync_enabled(False)
         self._retry_timer.stop()  # this start supersedes any pending retry
-        self.main.log_event(self.view.display_name(), "info", command_summary(
-            self.profile,
-            watch=watch,
-            guard=load_settings()["deletion_guard"],
-        ))
+        # retries while the server is off stay silent, on the card and in the log
+        if not self._offline:
+            self.view._set_status("connect")
+            self.main.log_event(self.view.display_name(), "info", command_summary(
+                self.profile,
+                watch=watch,
+                guard=load_settings()["deletion_guard"],
+            ))
         self._start_process(proc, args)
 
     def _on_output(self, proc: QProcess):
-        text = bytes(proc.readAllStandardOutput()).decode(errors="replace")
+        # incremental: a read may end in the middle of a multi-byte character
+        text = self._decoder.decode(bytes(proc.readAllStandardOutput()))
         self._output_tail = (self._output_tail + text)[-4000:]
         # progress lines are rewritten in place with \r, so split on both
         parts = re.split(r"\r\n|\r|\n", self._line_buf + text)
@@ -147,99 +204,187 @@ class SyncEngine(QObject):
             self._handle_line(line)
 
     def _handle_line(self, line: str):
-        m = _PROGRESS_RE.match(line)
-        if m:
-            self._report_progress(min(int(m.group(1)), 100), m.group(2).strip())
+        progress = progress_of(line)
+        if progress:
+            self._report_progress(*progress)
             return
         s = line.strip()
         if not s:
             return
-        held = skipped_deletion_path(s)
-        if held is not None and held not in self._held_deletions:
-            self._held_deletions.append(held)
         if s.split() == ["local", "remote"]:  # reconcile column header
             return
-        if _SPINNER_RE.match(s):
-            self.view._set_activity(f"Checking {s[2:]}")
+        if SPINNER_RE.match(s):
+            self._scanning(f"Checking {s[2:]}")
             return
-        if "Connected [" in s:
+        if s.startswith("Connected ["):
+            self._server_answered()
             self.view._set_status("running")  # connection is up, scanning/syncing
-            self._emit(line)
+            # not classify()'s host: unison sorts the two, it may be this one
+            self.main.log_event(self.view.display_name(), "info",
+                                f"Connected to {self.profile['host']}")
             return
-        if any(k in s for k in _NOISE_SNIPPETS):
-            # unison prints the 'skipped:' deletion-guard lines AFTER the
-            # summary line, so the round can only be evaluated at a boundary
-            # that comes after them: in watch mode that is the next
-            # "Sleeping for" (polling fallback) or "Waiting for changes from
-            # server" (fsmonitor) line, both already intercepted here. Manual
-            # syncs have no such line and are flushed in _on_finished instead.
-            if "Looking for changes" in s:
-                # this is the head of the next round's work (initial,
-                # poll-triggered, or fsmonitor-triggered): the elapsed time
-                # used by _emit's "Synced ... in N s" should count from here,
-                # not from the idle boundary line or the process start
-                self._round_start_time = time.monotonic()
-            if "Sleeping for" in s or "Waiting for changes from server" in s:
+        if s == "Looking for changes" or s.startswith("Sleeping for"):
+            if self._round_open:  # the details we were waiting for never came
                 self._round_ended()
-            if "Waiting for changes from server" in s:
-                self._clear_progress()  # watch burst finished
-                if self._last_watch and self.process:
-                    self.view._set_status("watching")
+            if s == "Looking for changes":
+                self._server_answered()
+                # head of a round: the elapsed time in "Synced … in N s"
+                # counts from here, not from the process start
+                self._round_open = True
+                self._round_start_time = time.monotonic()
+                self._scanning("Looking for changes")
             return
-        if "Nothing to do" in s:
-            self._clear_progress()
-            if self._last_watch and self.process:
-                self.view._set_status("watching")
-                return  # idle poll round, don't repeat this every 30 s
-            self._emit(line)
+        if s == "Waiting for changes from server":
+            self._scanning(f"Waiting for {self.profile['host']} to finish looking for changes")
             return
-        if "Synchronization complete" in s:
+        self._scan_timer.stop()
+        if s.startswith(FIRST_SYNC):
+            self._note_first_sync()
+            return
+        if self._stopping and s == "Terminated!":
+            return
+        if s.startswith("Nothing to do"):
             self._clear_progress()
-            if self._last_watch and self.process:
-                self.view._set_status("watching")  # poll round done, watch is live
+            if not self._last_watch:  # an idle poll round would repeat this every 30 s
+                self._emit(line)
+            self._round_open = True
+            self._round_ended()
+            return
+        counts = summary_counts(s)
+        if counts:
+            self._server_answered()
+            self._clear_progress()
+            _done, skipped, failed = counts
+            self._round_open = True
+            self._round_failed = failed > 0
+            self._details_left = skipped + failed
+            self._summary = line
+            if not self._details_left:
+                self._round_ended()
+            return
+        if is_detail(line):
+            self._on_detail(line, s)
+            return
         if s.startswith("[END] "):
             self._activity_file = s.removeprefix("[END] ")
             self.view._set_activity(self._activity_file)
         self._emit(line)
 
+    def _scanning(self, text: str):
+        if self.view.current_state() == "watching":
+            return  # routine rounds of a live watch
+        self._scan_text = text
+        self.view._set_activity(text)
+        if self.process:
+            self._scan_timer.start()
+
+    def _show_scan_time(self):
+        minutes, seconds = divmod(int(time.monotonic() - self._round_start_time), 60)
+        self.view._set_activity(f"{self._scan_text} · {minutes}:{seconds:02d}")
+
+    def _note_first_sync(self):
+        if self.profile.get("last_sync"):
+            self.main.log_event(
+                self.view.display_name(), "warn",
+                "⚠ Unison has no record of the earlier syncs of this pair (its memory in "
+                "~/.unison was removed, or a computer changed name). It compares "
+                "everything again: files that differ become conflicts, and files deleted "
+                "on one side come back.")
+        else:
+            self.main.log_event(
+                self.view.display_name(), "info",
+                "First sync of this pair: every file is compared, which can take a long "
+                "time for a big folder. Stopping is safe; the next sync carries on.")
+
+    def _on_detail(self, line: str, s: str):
+        """One skipped:/failed: line. Each round of a polling watch lists the
+        same items again, so only new ones are logged."""
+        self._round_open = True
+        held = skipped_deletion_path(s)
+        conflict = skipped_conflict_path(s)
+        if held is not None and held not in self._held_deletions:
+            self._held_deletions.append(held)
+        elif conflict is not None and conflict not in self._held_conflicts:
+            self._held_conflicts.append(conflict)
+        self._round_skips.add(s)
+        if s not in self._logged_skips:
+            self._logged_skips.add(s)
+            self._new_skips += 1
+            if self._new_skips <= _MAX_SKIP_LINES:
+                self._emit(line)
+        self._details_left -= 1
+        if self._details_left == 0:
+            self._round_ended()
+
     def _emit(self, line: str):
-        """Classify one raw unison line and hand it to the log."""
+        """Classify one raw unison line and hand it to the log.
+
+        Until the server answers, and for lines about a lost connection,
+        nothing is logged yet: only the exit tells whether they were a real
+        problem or just the other computer being off (see _on_finished)."""
         result = classify(line, elapsed=time.monotonic() - self._round_start_time)
         if result is None:
             return
-        level, message = result
-        self.main.log_event(self.view.display_name(), level, message)
+        if self.process and (not self._connected or offline_reason(line)
+                             or "Lost connection with the server" in line):
+            self._held_log.append(result)
+            return
+        self.main.log_event(self.view.display_name(), *result)
+
+    def _server_answered(self):
+        self._connected = True
+        self._offline = False
+        self._flush_held_log()
+
+    def _flush_held_log(self):
+        held, self._held_log = self._held_log, []
+        for level, message in held:
+            self.main.log_event(self.view.display_name(), level, message)
 
     # ---------- deletion guard ----------
 
-    def _round_ended(self) -> bool:
-        """Evaluate the deletions unison held back during the round that
-        just finished (watch rounds and manual syncs alike). Returns True
-        if THIS round held any deletions.
+    def _round_ended(self):
+        """Evaluate the round that just finished (watch rounds and manual
+        syncs alike): what unison held back, and what is left in conflict.
 
-        A round is a FULL scan (manual sync, or watch with the polling
-        fallback: -repeat 30 always re-lists everything) or a PARTIAL round
-        (fsmonitor watch: an event-triggered round only re-lists the paths
-        that changed, so an unrelated event or a spurious empty round must
-        not blank out deletions a previous round already found). Full
-        rounds replace the pending set; partial rounds only union new
-        entries in, and an empty partial round leaves prompted state alone.
+        A round is a FULL scan (manual sync, the first round of a watch, or
+        any round of the polling fallback: -repeat 30 always re-lists
+        everything) or a PARTIAL round (fsmonitor watch: an event-triggered
+        round only re-lists the paths that changed, so an unrelated event
+        must not blank out what a previous round already found). Full rounds
+        replace the pending sets; partial rounds only union new entries in,
+        and an empty partial round leaves prompted state alone.
         """
+        self._round_open = False
+        self._details_left = 0
         held, self._held_deletions = self._held_deletions, []
+        conflicts, self._held_conflicts = set(self._held_conflicts), []
+        self._only_skips = bool(self._round_skips) and not self._round_failed
+        self._log_summary()
         this_round = {
             (rel, deletion_direction(self.profile["local"], rel)) for rel in held
         }
-        full_round = not self._last_watch or self._poll_fallback
-        if full_round:
+        if self._full_scan or self._poll_fallback:
             self._pending_deletions = this_round
             if not self._pending_deletions:
                 self._prompted_deletions.clear()
+            self.conflicts = conflicts
+            self._logged_skips = set(self._round_skips)
         else:
             self._pending_deletions |= this_round
+            self.conflicts |= conflicts
+        self._round_skips = set()
+        self._full_scan = not self._last_watch
+        if self._last_watch and self.process:
+            self.view._set_activity("")
+            self.view._set_status("watching")
         self.view.on_pending_changed()
         if self._pending_deletions - self._prompted_deletions:
             self._prompted_deletions |= self._pending_deletions
             self.view.request_deletions_prompt()
+        if self._round_failed:
+            self._round_failed = False
+            return
         # displayed timestamp is always fresh; disk write at most once a minute
         # (polling watch ends a round every 30 s), tracked against the last
         # value actually persisted so a steady 30 s cadence still saves hourly
@@ -247,7 +392,28 @@ class SyncEngine(QObject):
         if self.profile["last_sync"] - self._last_sync_saved >= 60:
             self.main.persist()
             self._last_sync_saved = self.profile["last_sync"]
-        return bool(this_round)
+
+    def _log_summary(self):
+        line, self._summary = self._summary, ""
+        new, self._new_skips = self._new_skips, 0
+        if new > _MAX_SKIP_LINES:
+            self.main.log_event(
+                self.view.display_name(), "warn",
+                f"⚠ … and {new - _MAX_SKIP_LINES} more like these")
+        counts = summary_counts(line)
+        # a watch round that moved nothing and only met known skips is no news
+        if counts and (counts[0] or counts[2] or new or not self._last_watch):
+            self._emit(line)
+
+    def forget_history(self):
+        """The pair points somewhere else now."""
+        self._pending_deletions = set()
+        self._prompted_deletions = set()
+        self.conflicts = set()
+        self._poll_fallback = False
+        self.profile.pop("last_sync", None)
+        self._last_sync_saved = 0.0
+        self.view.on_pending_changed()
 
     def deletions_handled(self, rels: list[str]):
         """Called (via the row) by DeletionsDialog after an apply/restore run."""
@@ -271,6 +437,7 @@ class SyncEngine(QObject):
     def _clear_progress(self):
         self._pct = None
         self._activity_file = None
+        self._scan_timer.stop()
         self.view._set_activity("")
         self.view.hide_progress()
         self.main.report_progress(self.view, None, "")
@@ -278,105 +445,194 @@ class SyncEngine(QObject):
     # ---------- process lifecycle ----------
 
     def stop(self):
-        self._stopping = True
+        """Ask unison to stop. It exits on its own once it has cleaned up its
+        partial copies; see wait_stopped() to block until then."""
+        self._stopping = self._asked_to_stop = True
         self._retry_timer.stop()
         if self.process:
+            self._clear_progress()
+            self.view._set_activity("Stopping…")
             self.process.terminate()
-            if not self.process.waitForFinished(3000):
-                self.process.kill()
-        elif self.view.current_state() == "retry":
+            self._kill_timer.start(STOP_GRACE_MS)
+        elif self.view.current_state() in ("retry", "offline"):
             # cancelled during the retry wait: nothing left to finish and
             # flip the status back, or the card would show "retry" forever
+            self._offline = False
             self.view._set_status("idle")
+
+    def wait_stopped(self, ms: int = STOP_GRACE_MS):
+        """Block until a stop()ped process is gone, killing it after ms."""
+        proc = self.process
+        if proc and not proc.waitForFinished(ms):
+            proc.kill()
+            proc.waitForFinished(1000)
+
+    def is_busy(self) -> bool:
+        return self.process is not None or self._on_hold
+
+    def hold(self):
+        """Keep unison off the replicas while a dialog runs its own unison on
+        them: unison itself does not stop two runs from colliding."""
+        self._on_hold = True
+
+    def release(self):
+        self._on_hold = False
+        if (self.view.is_watch_on() and not self.process
+                and not self._retry_timer.isActive()):
+            self._start_unison(watch=True)
 
     def _on_error(self, error: QProcess.ProcessError):
         if error == QProcess.ProcessError.FailedToStart:
             self.main.log_event(
                 self.view.display_name(), "error",
-                "✕ Could not run 'unison' — is it installed?")
-            self._cleanup(failed=True)
+                f"✕ Could not run unison: {self.process.errorString()}")
+            self._cleanup("error")
             self.view.set_watch_on(False)
 
     def _on_finished(self, code: int, _status):
         if self._line_buf:
             self._handle_line(self._line_buf)
             self._line_buf = ""
-        if code not in (0, 1):
-            self.main.log_event(
-                self.view.display_name(), "error", f"✕ unison exited (code {code})")
         tail = self._output_tail
         was_watch = self._last_watch
-        # the process exit is itself a round boundary (the only one for a
-        # manual sync, which prints no further "Sleeping for"/"Waiting for
-        # changes" line): flush whatever this round held BEFORE deciding
-        # whether exit 1 is a real failure, so held_ok reflects the CURRENT
-        # round's result rather than a possibly-stale _pending_deletions.
-        # Only exits that completed a round count (0 = clean, 1 = skips):
-        # a failed connect, fatal abort (exit 3) or killed process finished
-        # no round — evaluating it would blank the pending badge, re-arm
-        # the auto-prompt and bump last_sync on a run that synced nothing.
+        # a round still open at the exit is evaluated now, but only if it was
+        # completed (0 = clean, 1 = skips): a failed connect, fatal abort
+        # (exit 3) or killed process finished no round — evaluating it would
+        # blank the pending badge, re-arm the auto-prompt and bump last_sync
+        # on a run that synced nothing.
         # (!= CrashExit rather than == NormalExit: tests drive _on_finished
         # with a None status, which must stay on the completed-round path)
-        if code in (0, 1) and _status != QProcess.ExitStatus.CrashExit:
-            round_held = self._round_ended()
-        else:
-            self._held_deletions = []
-            round_held = False
-        # exit 1 just means "some items skipped": with deletions held back
-        # by the guard that is the expected, successful outcome
-        held_ok = code == 1 and round_held
-        self._cleanup(failed=code != 0 and not held_ok)
+        if (code in (0, 1) and _status != QProcess.ExitStatus.CrashExit
+                and self._round_open):
+            self._round_ended()
+        # exit 1 just means "some items skipped": with deletions held back by
+        # the guard, or conflicts waiting for a decision, that is expected
+        ok = code == 0 or (code == 1 and self._only_skips)
+        self._only_skips = False
 
-        if code != 0 and ("Host key verification failed" in tail
-                          or "IDENTIFICATION HAS CHANGED" in tail
-                          or ("Host key for" in tail and "has changed" in tail)):
-            self.view.set_watch_on(False)
+        if self._asked_to_stop:  # the exit code says nothing then
+            self._held_log = []
+            self._cleanup("idle")
+            if self._stopping:
+                self.view.set_watch_on(False)
+            elif self.view.is_watch_on():  # switched on again meanwhile
+                self._start_unison(watch=True)
+            return
+        if ok:
+            self._flush_held_log()
+            self._cleanup("idle")
+            if self.view.is_watch_on():
+                if was_watch:
+                    self._schedule_retry()
+                else:  # switched on while this one-shot sync was running
+                    self._start_unison(watch=True)
+            return
+
+        if ("Host key verification failed" in tail
+                or "IDENTIFICATION HAS CHANGED" in tail
+                or ("Host key for" in tail and "has changed" in tail)):
+            self._fail(f"unison exited (code {code})")
             self.view.request_hostkey_fix()
             return
 
-        if code != 0 and is_replica_wipe(tail):
+        if is_replica_wipe(tail):
             # retrying would abort the same way forever: stop the watch and
             # let the user decide what to do with the emptied replica
-            self.view.set_watch_on(False)
-            self._stopping = True
-            self.view.request_wipe_recovery()
+            self._fail(f"unison exited (code {code})")
+            self.view.request_wipe_recovery(resume_watch=was_watch)
             return
 
-        if not (was_watch and self.view.is_watch_on() and not self._stopping):
-            if was_watch:
-                self.view.set_watch_on(False)
+        reason = fatal_reason(tail, self.profile, connected=self._connected)
+        if reason:
+            self._fail(reason)
             return
 
-        # daemon mode: the watch must stay alive while the button is on
-        if "No file monitoring helper program found" in tail and not self._poll_fallback:
+        unreachable = None if self._connected else next(
+            filter(None, map(offline_reason, tail.splitlines())), None)
+        if unreachable:
+            self._server_offline(unreachable)
+            return
+
+        if (was_watch and "No file monitoring helper program found" in tail
+                and not self._poll_fallback):
             self._poll_fallback = True
+            self._held_log = []
+            where = (self.profile["host"] if "Server: No file monitoring" in tail
+                     else "this computer")
             self.main.log_event(
                 self.view.display_name(), "warn",
-                "⚠ 'unison-fsmonitor' is missing on one side — falling back to "
+                f"⚠ 'unison-fsmonitor' is missing on {where} — falling back to "
                 f"polling every {POLL_INTERVAL_SEC} s",
             )
-            self._start_unison(watch=True)
+            self._cleanup("idle")
+            if self.view.is_watch_on():
+                self._start_unison(watch=True)
             return
 
-        ran = time.monotonic() - self._start_time
-        delay = 5 if ran > 120 else self._restart_delay
-        self._restart_delay = 5 if ran > 120 else min(self._restart_delay * 2, 60)
-        self.main.log_event(
-            self.view.display_name(), "warn", f"↻ Watch interrupted, retrying in {delay} s")
+        if self._connected and "Lost connection with the server" in tail:
+            self._held_log = []
+            self.main.log_event(
+                self.view.display_name(), "warn", "⚠ The connection was lost")
+        else:
+            self._flush_held_log()
+            if code != 2:  # 2 = some items failed, and those are in the log
+                self.main.log_event(
+                    self.view.display_name(), "error", f"✕ unison exited (code {code})")
+        self._cleanup("error")
+        if self.view.is_watch_on():
+            self._schedule_retry()
+
+    def _fail(self, reason: str):
+        """A failure only the user can fix: stop, and say so in red."""
+        self._flush_held_log()
+        self.main.log_event(self.view.display_name(), "error", f"✕ {reason}")
+        self._cleanup("error")
+        self._stopping = True
+        self._offline = False
+        self.view.set_watch_on(False)
+
+    def _server_offline(self, why: str):
+        """The other computer is off or out of reach: normal, not an error.
+        Said once; a watch then keeps trying until it answers."""
+        self._held_log = []
+        watching = self.view.is_watch_on()
+        if not self._offline:
+            self.main.log_event(
+                self.view.display_name(), "warn",
+                f"{self.profile['host']} is offline or out of reach ({why}). "
+                + ("Trying again quietly until it answers." if watching
+                   else "Nothing was synced; try again when it is on."))
+        self._offline = watching
+        self._retry_secs = 0
+        self._cleanup("offline")
+        if watching:
+            self._schedule_retry("offline")
+
+    def _schedule_retry(self, state: str = "retry"):
+        """Daemon mode: the watch must stay alive while the button is on."""
+        healthy = state == "retry" and time.monotonic() - self._start_time > 120
+        delay = 5 if healthy else self._restart_delay
+        self._restart_delay = 5 if healthy else min(self._restart_delay * 2, 60)
+        if state == "retry":
+            self.main.log_event(
+                self.view.display_name(), "warn",
+                f"↻ Watch interrupted, retrying in {delay} s")
         self._retry_secs = delay
-        self.view._set_status("retry")
+        self.view._set_status(state)
         self._retry_timer.start(delay * 1000)
 
     def _restart_watch(self):
         if self._stopping or not self.view.is_watch_on():
             self.view._set_status("idle")
             return
-        if self.process:  # a manual Sync is running; wait for it to finish
+        if self.process or self._on_hold:  # wait for the other run to finish
             self._retry_timer.start(10_000)
             return
         self._start_unison(watch=True)
 
-    def _cleanup(self, failed: bool):
+    def _cleanup(self, state: str):
+        """Forget the finished process and show state on the card."""
+        self._kill_timer.stop()
         cleanup_wrapper(self._askpass_file)
         self._askpass_file = None
         self._clear_progress()
@@ -384,7 +640,7 @@ class SyncEngine(QObject):
             self.process.deleteLater()
             self.process = None
         self.view.set_sync_enabled(True)
-        self.view._set_status("error" if failed else "idle")
+        self.view._set_status(state)
         # flush a last_sync recorded since the last throttled persist, so the
         # final round of a sync/watch session is never lost
         if self.profile.get("last_sync", 0) > self._last_sync_saved:

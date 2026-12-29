@@ -2,6 +2,7 @@
 
 import glob
 import os
+import shutil
 import stat
 import tempfile
 from pathlib import Path
@@ -33,7 +34,15 @@ def _control_dir() -> Path:
     """Directory for ssh ControlMaster sockets (must not contain spaces:
     unison splits the -sshargs string on whitespace)."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    path = Path(runtime) / "unisonmaster" if runtime else CONFIG_DIR / "sockets"
+    if runtime:
+        path = Path(runtime) / "unisonmaster"
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o700)
+            return path
+        except OSError:
+            pass  # containers often set the variable but not the folder
+    path = CONFIG_DIR / "sockets"
     path.mkdir(parents=True, exist_ok=True)
     path.chmod(0o700)
     return path
@@ -49,6 +58,8 @@ def ssh_base_options(settings: dict) -> list[str]:
         "-o", "ControlMaster=auto",
         "-o", f"ControlPath={_control_dir()}/um-%C",
         "-o", "ControlPersist=600",
+        # a computer that is off may not even refuse: don't wait 2 minutes
+        "-o", "ConnectTimeout=15",
         # detect dead connections in ~30 s so the watch supervisor restarts
         "-o", "ServerAliveInterval=10",
         "-o", "ServerAliveCountMax=3",
@@ -64,6 +75,31 @@ def _ssh_options(settings: dict) -> str:
     """The same options as one whitespace-joined string for unison -sshargs
     (unison re-splits it on whitespace, so the socket path must be space-free)."""
     return " ".join(ssh_base_options(settings))
+
+
+def add_user_bin_to_path() -> None:
+    """Desktop launches often lack ~/.local/bin, where a static unison and its
+    unison-fsmonitor (which unison itself looks up on PATH) tend to live."""
+    user_bin = os.path.expanduser("~/.local/bin")
+    path = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    if user_bin not in path:
+        os.environ["PATH"] = os.pathsep.join([*path, user_bin])
+
+
+def preflight(profile: dict) -> str | None:
+    """What makes starting unison for this pair pointless, in plain words."""
+    if not shutil.which("unison"):
+        return ("Unison is not installed on this computer (looked in PATH and "
+                "~/.local/bin). Install the 'unison' package and try again.")
+    if not os.path.isdir(profile["local"]):
+        # unison would create it, or take it for a folder whose files were
+        # all deleted
+        return (f"The local folder {profile['local']} does not exist. If it is on another "
+                "drive, connect it first. Nothing was synced.")
+    if profile.get("password") and not shutil.which("sshpass"):
+        return ("This pair uses a password, which needs the 'sshpass' program. "
+                "Install it, or use an SSH key.")
+    return None
 
 
 def backup_args() -> list[str]:

@@ -40,6 +40,8 @@ def state_label(
         return f"Watching (polling every {poll_secs} s)" if poll else "Watching (instant)"
     if state == "retry":
         return f"Reconnecting in {retry_secs} s" if retry_secs else "Reconnecting…"
+    if state == "offline":  # normal, not a failure: the other computer is off
+        return f"Offline · trying again in {retry_secs} s" if retry_secs else "Offline"
     if state == "error":
         return "Failed — see log"
     return ""

@@ -19,21 +19,40 @@ from PySide6.QtWidgets import (
 )
 
 from .config import load_settings
-from .deletion_guard import restore_args
+from .deletion_guard import MAX_CARDS, path_batches, restore_args, run_unison_job, stop_job
+from .log_model import fatal_reason
 from .unison_cmd import (
-    cleanup_wrapper, common_args, prepare_unison_process, process_env_and_sshcmd,
-    roots, ssh_base_options,
+    cleanup_wrapper, common_args, deletion_guard_args, prepare_unison_process,
+    process_env_and_sshcmd, roots, ssh_base_options,
 )
 
-_ARROW_RE = re.compile(r"<[-=]\?[-=]>")
-_STATUS_WORDS = (
-    "new file|new dir|new link|chgd link|props changed|props|changed|deleted|absent|dir"
-)
-_RIGHT_RE = re.compile(rf"^\s*(?:({_STATUS_WORDS})\s+)?(.*?)\s*$")
-_LEFT_RE = re.compile(rf"({_STATUS_WORDS})\s*$")
-# dumbtty item prompts ("[]", "[f]", …) share the line with echoed input,
-# so lines are split on them and each segment parsed on its own
-_PROMPT_RE = re.compile(r"\s*\[[a-zA-Z/<>]*\]\s*")
+# One line of the listing the "L" command prints, all columns fixed-width:
+#   "  changed  <-?-> deleted    some/path  "
+# The first one shares its line with the prompt ("… [] L  changed  <-?-> …").
+# Matching the exact columns matters: a path may itself contain "[x]" or
+# "<-?->", and a truncated path would be resolved as a different file.
+_CONFLICT_RE = re.compile(r"^(?:.*\] L)?  (.{8}) <-[?M]-> (.{8})   (.+)  $")
+
+
+def parse_conflicts(out: str) -> dict[str, tuple[str, str]]:
+    """{path: (what happened locally, … on the server)} from a scan."""
+    found: dict[str, tuple[str, str]] = {}
+    for line in re.split(r"[\r\n]+", out):
+        m = _CONFLICT_RE.match(line)
+        if m:
+            found[m.group(3)] = (m.group(1).strip(), m.group(2).strip())
+    return found
+
+
+def settle_dates_args(profile: dict, others: list[str]) -> list[str]:
+    """A sync that also gives files with the same content on both sides the
+    newer date and permissions. The real conflicts (others) are left out; if
+    another appears meanwhile, -copyonconflict keeps the losing version."""
+    args = (roots(profile) + ["-batch", "-auto"] + deletion_guard_args(profile)
+            + common_args(profile) + ["-prefer", "newer", "-copyonconflict"])
+    for rel in others:
+        args += ["-ignore", "Path " + re.sub(r"([][\\*?{},])", r"\\\1", rel)]
+    return args
 
 
 def _fmt_time(ts: float | None) -> str:
@@ -53,11 +72,14 @@ class ConflictsDialog(QDialog):
         self.conflicts: dict[str, dict] = {}   # rel path -> details
         self._widgets: dict[str, dict] = {}
         self._full_to_rel: dict[str, str] = {}
+        self._jobs: list[list[str]] = []       # unison runs still to do
+        self._resolving = ""                   # what they do, for the info line
+        self._closing = False
         self._scan_proc: QProcess | None = None
         self._stat_proc: QProcess | None = None
         self._apply_proc: QProcess | None = None
         self._wrappers: list[str] = []
-        self._scan_out = ""
+        self._scan_out = b""
         self._action_buttons: list[QPushButton] = []
 
         self.setWindowTitle(f"Conflicts — {row.display_name()}")
@@ -82,7 +104,14 @@ class ConflictsDialog(QDialog):
         self.all_remote_btn.setToolTip("Resolve every conflict keeping the REMOTE version")
         self.all_remote_btn.clicked.connect(
             lambda: self._resolve(list(self.conflicts), "remote"))
-        self._action_buttons += [rescan_btn, self.all_local_btn, self.all_remote_btn]
+        self.dates_btn = QPushButton()
+        self.dates_btn.setToolTip(
+            "These files are identical on both sides except for their date or "
+            "permissions. The newer ones are kept; no content is overwritten.")
+        self.dates_btn.clicked.connect(self._settle_dates)
+        self.dates_btn.hide()
+        self._action_buttons += [
+            rescan_btn, self.dates_btn, self.all_local_btn, self.all_remote_btn]
 
         top = QHBoxLayout()
         top.addWidget(self.info)
@@ -94,6 +123,11 @@ class ConflictsDialog(QDialog):
         self.list_layout = QVBoxLayout()
         self.list_layout.setSpacing(8)
         self.list_layout.setContentsMargins(4, 4, 4, 4)
+        self.more_label = QLabel()
+        self.more_label.setObjectName("subtle")
+        self.more_label.setWordWrap(True)
+        self.more_label.hide()
+        self.list_layout.addWidget(self.more_label)
         self.list_layout.addStretch()
         container = QWidget()
         container.setLayout(self.list_layout)
@@ -106,8 +140,13 @@ class ConflictsDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
+        dates_row = QHBoxLayout()
+        dates_row.addWidget(self.dates_btn)
+        dates_row.addStretch()
+
         layout.addWidget(head)
         layout.addLayout(top)
+        layout.addLayout(dates_row)
         layout.addWidget(scroll)
         layout.addWidget(buttons)
 
@@ -128,6 +167,9 @@ class ConflictsDialog(QDialog):
         for w in self._widgets.values():
             for btn in w["buttons"]:
                 btn.setEnabled(enabled)
+        n = len(self._date_only())
+        self.dates_btn.setText(f"Settle {n} date-only difference{'s' if n != 1 else ''}")
+        self.dates_btn.setVisible(n > 0)
         has = bool(self.conflicts)
         self.all_local_btn.setEnabled(enabled and has)
         self.all_remote_btn.setEnabled(enabled and has)
@@ -139,6 +181,11 @@ class ConflictsDialog(QDialog):
         self._widgets = {}
         self.conflicts = {}
         self._full_to_rel = {}
+        self.more_label.hide()
+
+    def _date_only(self) -> list[str]:
+        return [rel for rel, c in self.conflicts.items()
+                if c["left"].startswith("props") and c["right"].startswith("props")]
 
     def _rescan(self):
         if self._busy():
@@ -154,38 +201,31 @@ class ConflictsDialog(QDialog):
         args = (roots(self.profile) + ["-ui", "text", "-dumbtty"]
                 + common_args(self.profile) + extra)
 
-        self._scan_out = ""
+        self._scan_out = b""
         proc.readyReadStandardOutput.connect(
             lambda: self._collect_scan_output(proc))
         proc.finished.connect(self._scan_finished)
+        proc.errorOccurred.connect(
+            lambda error: error == QProcess.ProcessError.FailedToStart
+            and self._scan_finished(-1, None))
         self._scan_proc = proc
         proc.start("unison", args)
-        # list every pending change tersely, then quit WITHOUT propagating
-        proc.write(b"L\nq\n")
-        proc.closeWriteChannel()
 
     def _collect_scan_output(self, proc: QProcess):
-        self._scan_out += bytes(proc.readAllStandardOutput()).decode(errors="replace")
+        self._scan_out += bytes(proc.readAllStandardOutput())
+        if self._scan_out.endswith(b"Press return to continue.[<ret>] "):
+            # the note about a pair that was never synced
+            proc.write(b"\n")
+        elif re.search(rb"\[[^\]\n]*\] $", self._scan_out):  # the first item's prompt
+            # list every pending change tersely, then quit WITHOUT propagating
+            proc.write(b"L\nq\n")
+            proc.closeWriteChannel()
 
     def _scan_finished(self, _code: int, _status):
-        out = self._scan_out
-        segments = []
-        for raw in out.replace("\r", "\n").splitlines():
-            segments += _PROMPT_RE.split(raw)
-        for seg in segments:
-            m = _ARROW_RE.search(seg)
-            if not m:
-                continue
-            left = seg[:m.start()].strip()
-            m3 = _LEFT_RE.search(left)
-            left = m3.group(1) if m3 else left
-            m2 = _RIGHT_RE.match(seg[m.end():])
-            right, path = (m2.group(1) or ""), m2.group(2)
-            if not path or path in self.conflicts:
-                continue
-            local_file = os.path.join(self.profile["local"], path)
+        out = self._scan_out.decode(errors="replace")
+        for path, (left, right) in parse_conflicts(out).items():
             try:
-                local_time = os.path.getmtime(local_file)
+                local_time = os.path.getmtime(os.path.join(self.profile["local"], path))
             except OSError:
                 local_time = None
             self.conflicts[path] = {
@@ -195,20 +235,35 @@ class ConflictsDialog(QDialog):
 
         if not self.conflicts:
             scanned = "Nothing to do" in out or "Reconciling changes" in out
-            if scanned:
+            if scanned and "<-?->" not in out:
                 self.info.setText("No conflicts found ✓")
+                self.row.engine.conflicts = set()
+                self.row.on_pending_changed()
             else:
                 self.info.setText("Scan failed — see the log.")
-                tail = [ln for ln in out.splitlines() if ln.strip()][-12:]
-                if tail:
-                    self.main.log("\n".join(tail))
+                tail = "\n".join([ln for ln in out.splitlines() if ln.strip()][-12:])
+                why = fatal_reason(tail, self.profile, connected="Connected [" in out)
+                if why:
+                    self.more_label.setText(why)
+                    self.more_label.show()
+                    self.main.log(f"✕ {why}", level="error")
+                elif tail:
+                    self.main.log(tail, level="error")
             self._set_actions_enabled(True)
             return
 
         n = len(self.conflicts)
         self.info.setText(f"{n} conflict{'s' if n != 1 else ''} found")
-        for path in self.conflicts:
+        self.row.engine.conflicts = set(self.conflicts)
+        self.row.on_pending_changed()
+        # the ones that need thought first
+        order = sorted(self.conflicts, key=set(self._date_only()).__contains__)
+        for path in order[:MAX_CARDS]:
             self._add_conflict_row(path)
+        if n > MAX_CARDS:
+            self.more_label.setText(
+                f"… and {n - MAX_CARDS} more. The buttons above act on all of them.")
+            self.more_label.show()
         self._set_actions_enabled(True)
         self._fetch_remote_times()
 
@@ -218,7 +273,7 @@ class ConflictsDialog(QDialog):
         p = self.profile
         base = p["remote"].rstrip("/")
         fulls = []
-        for rel in self.conflicts:
+        for rel in self._widgets:
             full = f"{base}/{rel}" if base else rel
             self._full_to_rel[full] = rel
             fulls.append(full)
@@ -267,6 +322,12 @@ class ConflictsDialog(QDialog):
         local_btn.setToolTip("Keep the LOCAL version (upload it to the server)")
         remote_btn = QPushButton("Remote ➜ local")
         remote_btn.setToolTip("Keep the REMOTE version (download it from the server)")
+        if self.conflicts[rel]["left"] == "deleted":
+            local_btn.setText("Delete on server")
+            local_btn.setToolTip("It was deleted locally: delete the server's copy too")
+        if self.conflicts[rel]["right"] == "deleted":
+            remote_btn.setText("Delete locally")
+            remote_btn.setToolTip("It was deleted on the server: delete the local copy too")
         local_btn.clicked.connect(lambda _=False, r=rel: self._resolve([r], "local"))
         remote_btn.clicked.connect(lambda _=False, r=rel: self._resolve([r], "remote"))
 
@@ -286,7 +347,7 @@ class ConflictsDialog(QDialog):
         self._widgets[rel] = {
             "frame": frame, "times": times_label, "buttons": (local_btn, remote_btn),
         }
-        self.list_layout.insertWidget(self.list_layout.count() - 1, frame)
+        self.list_layout.insertWidget(self.list_layout.count() - 2, frame)
         self._refresh_times(rel)
 
     def _refresh_times(self, rel: str):
@@ -312,44 +373,57 @@ class ConflictsDialog(QDialog):
     def _resolve(self, paths: list[str], direction: str):
         if not paths or self._busy():
             return
-        if len(paths) > 1:
-            arrow = "local ➜ remote" if direction == "local" else "remote ➜ local"
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Resolve all conflicts?")
-            box.setText(f"Overwrite {len(paths)} file(s) ({arrow})?")
-            box.setInformativeText("The losing side is kept as a versioned backup, but review the list first.")
-            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
-            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-            if box.exec() != QMessageBox.StandardButton.Yes:
-                return
-        p = self.profile
-        args = restore_args(p, "remote" if direction == "local" else "local", paths)
-
-        proc, wrapper, extra = prepare_unison_process(self, p)
-        if wrapper:
-            self._wrappers.append(wrapper)
-        args += extra
-
         arrow = "local ➜ remote" if direction == "local" else "remote ➜ local"
+        if len(paths) > 1:
+            loser = "server" if direction == "local" else "local"
+            if QMessageBox.warning(
+                self, "Resolve all conflicts?",
+                f"Replace the {loser} version of {len(paths)} files ({arrow})?\n\n"
+                "Files deleted on the side you keep are deleted on the other one too. "
+                "Each replaced or deleted version stays next to the original as a hidden "
+                ".unison.bak.* copy.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            ) != QMessageBox.StandardButton.Yes:
+                return
         n = len(paths)
-        self.info.setText(f"Resolving {n} file{'s' if n != 1 else ''} ({arrow})…")
+        lost_side = "remote" if direction == "local" else "local"
+        self._run_jobs(
+            f"Resolving {n} file{'s' if n != 1 else ''} ({arrow})",
+            [restore_args(self.profile, lost_side, some) for some in path_batches(paths)])
+
+    def _settle_dates(self):
+        if self._busy():
+            return
+        dates = self._date_only()
+        others = [rel for rel in self.conflicts if rel not in set(dates)]
+        self._run_jobs(f"Settling {len(dates)} date-only differences",
+                       [settle_dates_args(self.profile, others)])
+
+    def _run_jobs(self, what: str, jobs: list[list[str]]):
+        self._resolving, self._jobs = what, jobs
         self._set_actions_enabled(False)
-        self.main.log(f"[{self.row.display_name()}] resolving {n} conflict(s), {arrow}.")
+        self.main.log(f"[{self.row.display_name()}] {what[0].lower()}{what[1:]}.")
+        self._next_job()
 
-        proc.readyReadStandardOutput.connect(
-            lambda: self.main.log(
-                bytes(proc.readAllStandardOutput()).decode(errors="replace"), raw=True))
-        proc.finished.connect(self._apply_finished)
-        self._apply_proc = proc
-        proc.start("unison", args)
+    def _next_job(self):
+        left = len(self._jobs)
+        self.info.setText(f"{self._resolving}…" + (f" {left} steps left" if left > 1 else ""))
+        self._apply_proc = run_unison_job(
+            self, self.profile, self.main, self._jobs.pop(0), self._job_done)
 
-    def _apply_finished(self, code: int, _status):
+    def _job_done(self, code: int):
+        self._apply_proc = None
         name = self.row.display_name()
-        if code == 0:
-            self.main.log(f"[{name}] conflict resolution finished.")
-        else:
+        if code not in (0, 1):  # 1 = the rest went fine, something was skipped
             self.main.log(f"[{name}] conflict resolution failed (code {code}).", level="error")
+            self._jobs = []
+        if self._closing:
+            return
+        if self._jobs:
+            self._next_job()
+            return
+        self.main.log(f"[{name}] conflict resolution finished.")
         self._rescan()
 
     # ---------- lifecycle ----------
@@ -357,16 +431,14 @@ class ConflictsDialog(QDialog):
     @staticmethod
     def _kill_proc(proc: QProcess | None):
         if proc and proc.state() != QProcess.ProcessState.NotRunning:
-            try:
-                proc.finished.disconnect()
-                proc.readyReadStandardOutput.disconnect()
-            except (RuntimeError, TypeError):
-                pass
+            proc.blockSignals(True)
             proc.kill()
             proc.waitForFinished(1000)
 
     def done(self, result: int):
-        for proc in (self._scan_proc, self._stat_proc, self._apply_proc):
+        self._closing = True
+        stop_job(self._apply_proc)
+        for proc in (self._scan_proc, self._stat_proc):
             self._kill_proc(proc)
         for wrapper in self._wrappers:
             cleanup_wrapper(wrapper)

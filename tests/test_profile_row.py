@@ -7,6 +7,7 @@ import time
 import pytest
 from PySide6.QtCore import QProcess
 
+import unisonmaster.sync_engine as se
 from unisonmaster.profile_row import ProfileRow
 from unisonmaster.unison_cmd import build_argv
 
@@ -45,7 +46,9 @@ PROFILE = {
 
 
 @pytest.fixture
-def row(qapp):
+def row(qapp, monkeypatch):
+    # PROFILE's folder does not exist; these tests never really start unison
+    monkeypatch.setattr(se, "preflight", lambda _profile: None)
     main = StubMain()
     r = ProfileRow(main, dict(PROFILE))
     yield r
@@ -107,14 +110,21 @@ def test_retry_state_is_visible_not_green(row):
 
 def test_connected_line_is_logged(row):
     row.engine._handle_line("Connected [//abc//ws/Test -> //fedora//home/x/Test]")
-    assert any("Connected to abc" in line for line in row.main.lines)
+    # unison lists the two machines alphabetically, so abc may be this one
+    assert "Connected to example" in row.main.lines
 
 
 def test_steady_watch_sets_watching_status(row):
     row.engine._last_watch = True
     row.engine.process = QProcess(row)
     row._set_status("running")
-    row.engine._handle_line("Waiting for changes from server")
+    # printed while the server is still scanning: a first scan of a big tree
+    # must not already look like a live watch
+    row.engine._handle_line("Looking for changes")
+    row.engine._handle_line("  Waiting for changes from server")
+    assert row.status.toolTip() == "Syncing…"
+    assert "last_sync" not in row.profile
+    row.engine._handle_line("Nothing to do: replicas have not changed since last sync.")
     assert row.status.toolTip() == "Watching for changes"
     row.engine.process = None
 
@@ -273,9 +283,9 @@ def test_start_unison_forwards_engine_poll_fallback_to_build_argv(row, monkeypat
 # ---------- deletion guard ----------
 
 SKIPPED = "  skipped: {} (would delete a file with nodeletion or nodeletionpartial set)"
-ROUND_END = "Synchronization complete at 01:18:06  (0 items transferred, 2 skipped)"
+ROUND_END = "Synchronization complete at 01:18:06  (0 items transferred, {} skipped, 0 failed)"
 SLEEPING = "Sleeping for 30 seconds..."
-WAITING = "Waiting for changes from server"
+NEXT_ROUND = "Looking for changes"
 
 
 def _guard_settings(monkeypatch, tmp_path, on=True):
@@ -302,9 +312,9 @@ def test_unison_args_without_guard_when_disabled(row, monkeypatch, tmp_path):
 
 def _feed_round(row, rels):
     """Real unison transcript order: the summary line comes first, the
-    'skipped:' lines are printed AFTER it, and the round is only evaluated
-    at the boundary that follows (here: a manual-sync process exit)."""
-    row.engine._handle_line(ROUND_END)
+    'skipped:' lines are printed AFTER it, and the round is evaluated once
+    as many of them arrived as the summary announced."""
+    row.engine._handle_line(ROUND_END.format(len(rels)))
     for rel in rels:
         row.engine._handle_line(SKIPPED.format(rel))
     row.engine.process = QProcess(row)
@@ -395,11 +405,11 @@ def test_deletions_handled_prunes_pending(row, monkeypatch):
 
 def _feed_watch_round(row, rels, boundary):
     """Real transcript order for a watch round: summary, then the skipped
-    lines, then the boundary line that ends the round (poll: 'Sleeping for
-    30 seconds...'; fsmonitor: 'Waiting for changes from server')."""
+    lines, then (at once when polling, at the next change with fsmonitor)
+    the first line of what follows."""
     row.engine._last_watch = True
     row.engine.process = QProcess(row)
-    row.engine._handle_line(ROUND_END)
+    row.engine._handle_line(ROUND_END.format(len(rels)))
     for rel in rels:
         row.engine._handle_line(SKIPPED.format(rel))
     row.engine._handle_line(boundary)
@@ -428,11 +438,11 @@ def test_polling_watch_clean_round_clears_pending_state(row, monkeypatch):
     row.engine.process = None
 
 
-def test_fsmonitor_watch_round_evaluates_on_waiting_for_changes_line(row, monkeypatch):
+def test_fsmonitor_watch_round_evaluates_without_waiting_for_the_next_change(row, monkeypatch):
     prompts = []
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: prompts.append(1))
     row.engine._poll_fallback = False
-    _feed_watch_round(row, ["a.txt"], WAITING)
+    _feed_watch_round(row, ["a.txt"], "")  # idle: unison prints nothing more
     assert row.engine._pending_deletions == {("a.txt", "local")}
     assert prompts == [1]
     row.engine.process = None
@@ -445,18 +455,18 @@ def test_fsmonitor_partial_round_unions_instead_of_replacing(row, monkeypatch):
     with an empty result."""
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
     row.engine._poll_fallback = False
-    _feed_watch_round(row, ["a.txt"], WAITING)
+    _feed_watch_round(row, ["a.txt"], NEXT_ROUND)
     assert row.engine._pending_deletions == {("a.txt", "local")}
     assert row.engine._prompted_deletions == {("a.txt", "local")}
 
     # spurious round: unrelated file event, unison re-lists nothing held
-    _feed_watch_round(row, [], WAITING)
+    _feed_watch_round(row, [], NEXT_ROUND)
     assert row.engine._pending_deletions == {("a.txt", "local")}   # not cleared
     assert row.engine._prompted_deletions == {("a.txt", "local")}  # not cleared
     assert not row.pending_btn.isHidden()
 
     # a second, different held deletion shows up in a later partial round
-    _feed_watch_round(row, ["b.txt"], WAITING)
+    _feed_watch_round(row, ["b.txt"], NEXT_ROUND)
     assert row.engine._pending_deletions == {("a.txt", "local"), ("b.txt", "local")}
     row.engine.process = None
 
@@ -464,11 +474,11 @@ def test_fsmonitor_partial_round_unions_instead_of_replacing(row, monkeypatch):
 def test_fsmonitor_partial_round_pruned_only_via_deletions_handled(row, monkeypatch):
     monkeypatch.setattr(row, "_open_deletions_dialog", lambda: None)
     row.engine._poll_fallback = False
-    _feed_watch_round(row, ["a.txt", "b.txt"], WAITING)
+    _feed_watch_round(row, ["a.txt", "b.txt"], NEXT_ROUND)
     row.deletions_handled(["a.txt"])
     assert row.engine._pending_deletions == {("b.txt", "local")}
     # an empty partial round afterwards must not wipe the remaining item
-    _feed_watch_round(row, [], WAITING)
+    _feed_watch_round(row, [], NEXT_ROUND)
     assert row.engine._pending_deletions == {("b.txt", "local")}
     row.engine.process = None
 
@@ -476,7 +486,7 @@ def test_fsmonitor_partial_round_pruned_only_via_deletions_handled(row, monkeypa
 def test_wipe_abort_stops_watch_and_offers_recovery(row, monkeypatch):
     import unisonmaster.profile_row as pr
     offers = []
-    monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r: offers.append(r))
+    monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r, _resume: offers.append(r))
     row.watch_btn.setChecked(True)
     row.engine._last_watch = True
     row.engine._stopping = False
@@ -493,7 +503,7 @@ def test_wipe_abort_stops_watch_and_offers_recovery(row, monkeypatch):
 def test_wipe_abort_on_manual_sync_offers_recovery_without_watch_changes(row, monkeypatch):
     import unisonmaster.profile_row as pr
     offers = []
-    monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r: offers.append(r))
+    monkeypatch.setattr(pr, "offer_wipe_recovery", lambda r, _resume: offers.append(r))
     row.engine._last_watch = False
     row.engine._output_tail = "has been completely emptied"
     row.engine.process = QProcess(row)
@@ -602,7 +612,7 @@ def test_round_ended_persists_first_round_then_throttles(counting_row, monkeypat
 def test_cleanup_flushes_unpersisted_last_sync(counting_row):
     counting_row.profile["last_sync"] = time.time()
     counting_row.engine._last_sync_saved = 0.0
-    counting_row.engine._cleanup(failed=False)
+    counting_row.engine._cleanup("idle")
     assert counting_row.main.persist_count == 1
     assert counting_row.engine._last_sync_saved == counting_row.profile["last_sync"]
 
@@ -611,7 +621,7 @@ def test_cleanup_does_not_persist_when_already_flushed(counting_row):
     now = time.time()
     counting_row.profile["last_sync"] = now
     counting_row.engine._last_sync_saved = now
-    counting_row.engine._cleanup(failed=False)
+    counting_row.engine._cleanup("idle")
     assert counting_row.main.persist_count == 0
 
 
@@ -726,8 +736,8 @@ def test_watch_round_duration_reflects_the_round_not_the_process(row, monkeypatc
     row.engine.process = QProcess(row)
     row.engine._start_time = t[0] - 3600
     row.engine._round_start_time = t[0] - 3600
-    # boundary line: the previous (hour-old) round ends here
-    row.engine._handle_line("Waiting for changes from server")
+    # the previous (hour-old) round ends here
+    row.engine._handle_line("Sleeping for 30 seconds...")
     # a real idle gap before the next round's work begins
     t[0] += 3600
     # head of the next round's work
