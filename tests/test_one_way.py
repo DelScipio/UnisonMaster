@@ -106,3 +106,25 @@ def test_unknown_direction_never_runs(lab, qapp):
     row._copy_command()  # must not hand out a command either
     assert "does not know" in row.main.lines[-1]
     row.deleteLater()
+
+
+def test_one_way_watch_undoes_target_edits_but_keeps_extras(way, qapp, wait_until):
+    lab, src, dst, _state = way
+    (src / "f").write_text("source")
+    row = ProfileRow(StubMain(), lab.profile)
+    row.start_watch()
+    wait_until(lambda: row.current_state() == "watching")
+    (dst / "f").write_text("target edit")
+    wait_until(lambda: (dst / "f").read_text() == "source")
+    (dst / "extra").write_text("x")
+    (src / "new").write_text("n")
+    wait_until(lambda: (dst / "new").exists())
+    (src / "f").unlink()
+    (src / "last").write_text("l")
+    wait_until(lambda: (dst / "last").exists())
+    assert lab.tree(src) == {"new": "n", "last": "l"}
+    assert lab.tree(dst) == {"f": "source", "extra": "x", "new": "n", "last": "l"}
+    assert not row.engine._pending_deletions
+    row.stop()
+    row.engine.wait_stopped()
+    row.deleteLater()

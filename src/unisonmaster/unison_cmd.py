@@ -211,9 +211,9 @@ def build_argv(
 ) -> list[str]:
     """The complete argv for a sync or watch run of one pair.
 
-    No -prefer flag on a two-way pair: files changed on both sides are SKIPPED (exit 1) for the
-    Conflicts dialog instead of silently overwriting the older side. The
-    dialog's -force reruns carry backup_args(), so the loser is preserved
+    No -prefer flag on a two-way pair: files changed on both sides are
+    SKIPPED (exit 1) for the Conflicts dialog instead of silently overwriting
+    the older side. The dialog's -force reruns carry backup_args(), so the loser is preserved
     with one bulk-confirmed click. Conflict scans and deletion-guard reruns
     build their own differently shaped invocations from roots()/common_args()
     instead — they are not syncs and share no ordering with one, so folding

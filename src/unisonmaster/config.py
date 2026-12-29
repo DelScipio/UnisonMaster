@@ -84,7 +84,12 @@ def _write_json(path: Path, data, *, mode: int = 0o666) -> Path | None:
     if on_disk and on_disk != _known.get(path):
         kept = path.with_name(f"{path.name}.kept-{datetime.now():%Y%m%d-%H%M%S}")
         os.replace(path, kept)
-    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False), mode=mode)
+    try:
+        _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False), mode=mode)
+    except OSError:
+        if kept:
+            os.replace(kept, path)
+        raise
     stamp = _stamp(path)
     if stamp:
         _known[path] = stamp

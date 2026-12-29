@@ -195,7 +195,8 @@ def read_probe(out: str, profile: dict, local_version: str, local_fsmonitor: boo
         if not reason and "Host key verification failed" in out:
             reason = (f"The identity of {host} changed since the last connection. "
                       "Run a sync: it offers to accept the new one.")
-        return [("error", reason or f"Could not log in: {out.strip() or 'no answer'}")]
+        return [("error", reason or f"The test could not run on {host}: "
+                                    f"{out.strip() or 'no answer'}")]
     found = [("ok", f"Logged in to {host} as {profile['user']}.")]
 
     here, there = _version(local_version), _version(out)

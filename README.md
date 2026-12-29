@@ -12,16 +12,24 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 ## Features
 
 - **Folder pairs** — local folder ⇄ `ssh://user@host:port/path`, managed as compact cards with a per-pair name, a state icon and colour stripe, and actions on the title line. Ignores, conflicts and edit are icon buttons; *Open local folder*, *Copy full command* and *Remove pair* live in the ⋯ menu.
-- **One-shot sync** — batch mode with `-prefer newer`, no prompts.
+- **One-shot sync** — batch mode, no prompts; the button becomes *Stop* while it runs. Files changed on both sides are never overwritten: they are skipped and counted on the card until you pick a version in *Conflicts*.
+- **Direction** — each pair is two-way (default), *this computer → server*, or *server → this computer*. See [One-way pairs](#one-way-pairs).
+- **Deletion guard** — a file deleted on one side is not deleted on the other until you confirm it; the card shows how many are waiting, and you can restore them instead. If a whole side turns up empty the sync stops and asks.
 - **Watch mode (daemon)** — continuous sync via `unison -repeat watch`, supervised:
-  - auto-restarts with exponential backoff (5 s → 60 s) if the connection drops;
-  - automatically falls back to 30-second polling when `unison-fsmonitor` is not available on the remote.
+  - starts by itself when the app opens, if the pair says so (*Edit ▸ Start watching when UnisonMaster opens*, off by default);
+  - a server that is off or out of reach is shown as *Offline*, logged once, and retried quietly until it answers;
+  - auto-restarts with exponential backoff (5 s → 60 s) if the connection drops; problems only you can fix (login, missing Unison, wrong folder, bad ignore pattern) stop it with an explanation;
+  - automatically falls back to 30-second polling when `unison-fsmonitor` is not available on either side.
 - **Fast SSH** — all connections share one authenticated SSH master per host (`ControlMaster`/`ControlPersist`), so repeated syncs, watch restarts, and conflict scans skip the handshake (and the password with `sshpass`); keepalives (`ServerAliveInterval`) detect dead connections in ~30 s instead of hanging.
-- **Transfer settings** — global *Settings* dialog: deletion guard, SSH compression for slow links, and number of parallel transfers up front; fast AES-GCM ciphers (with automatic fallback) and rsync-based resume for interrupted large files behind *Advanced*, which opens itself whenever something inside it is off its default.
+- **Settings** — deletion guard, *Keep syncing when the window is closed* (tray icon, or a minimised window where there is no tray; off by default), SSH compression for slow links, and number of parallel transfers up front; fast AES-GCM ciphers (with automatic fallback) and rsync-based resume for interrupted large files behind *Advanced*, which opens itself whenever something inside it is off its default.
+- **One window** — starting the app again brings the running one to the front, so two copies never work on the same folders.
+- **Test connection** — in the pair form: checks the login, Unison and its version on both sides, `unison-fsmonitor`, and whether the remote folder exists and can be written. It changes nothing and needs only a shell on the server.
+- **Checked pairs** — the form refuses system folders and duplicate pairs, and asks before overlapping folders, your whole home folder, or a one-way copy.
 - **Transfer progress** — unison's `%`/ETA output is parsed into a slim per-card progress bar plus a status bar at the bottom that cycles between all active syncs every few seconds; the log stays clean (files only, no progress spam or blank lines).
-- **Conflict manager** — per-pair *Conflicts* button scans the pair without propagating anything, lists files changed on both sides with local/remote modification times (newest highlighted), and resolves each file — or all of them — in either direction (`local ➜ remote` / `remote ➜ local`).
-- **Ignore patterns** — free-form editor in native Unison syntax (`Name`, `Path`, `Regex`) plus a wizard with live preview, wildcard help, file/folder pickers, and one-click presets (`.git`, `node_modules`, `__pycache__`, …).
-- **Ignore packs** — browse the [github/gitignore](https://github.com/github/gitignore) template database (~250 templates: Python, Node, Rust, IDEs, OSes, …) with search-as-you-type, preview each template converted to Unison syntax, and insert it in one click; templates are cached for a week so it also works offline (negations `!` and `a/**/b` globs are skipped and reported, since `-ignore` can't express them).
+- **Conflict manager** — per-pair *Conflicts* button scans the pair without propagating anything, lists files changed on both sides with local/remote modification times (newest highlighted), and resolves each file — or all of them — in either direction (`local → remote` / `remote → local`). Files that differ only in date or permissions, typical of a first sync between two existing copies, can be settled in one go. The replaced version stays next to the file as a hidden `.unison.bak.*` copy, which is never synced.
+- **Ignore patterns** — free-form editor in native Unison syntax (`Name`, `Path`, `BelowPath`, `Regex`) plus a wizard with live preview, wildcard help, file/folder pickers, and one-click patterns. *Add code preset* skips what tools can recreate (`node_modules`, virtual environments, caches) and is offered on every new pair; it leaves out `build`, `lib`, `.env` and databases on purpose, since projects keep real data there.
+- **Git repositories** — synced whole, history included, but pointed out: use Git on one side at a time. *Skip worktree records* leaves out `.git/worktrees` and `.claude/worktrees`, whose paths are valid on one computer only.
+- **Ignore packs** — browse the [github/gitignore](https://github.com/github/gitignore) template database (~250 templates: Python, Node, Rust, IDEs, OSes, …) with search-as-you-type, preview each template converted to Unison syntax, and insert it in one click; templates are cached for a week so it also works offline (negations `!` and `a/**/b` globs are skipped and reported, since `-ignore` can't express them). These templates are written for Git: many also skip `.env`, databases or `build`, so check them before inserting.
 - **Batch actions** — smart toolbar buttons that act on the checked selection, or on everything when nothing is selected; select/deselect all; stop all. Keyboard shortcuts: add folder (`Ctrl+N`), settings (`Ctrl+,`), sync all (`Ctrl+Shift+S`), stop all (`Ctrl+.`), quit (`Ctrl+Q`).
 - **Host key changes** — detects the classic `Host key verification failed` after a server rebuild and offers to clean the stale `known_hosts` entry (`ssh-keygen -R`) and retry, with an explicit MITM warning.
 - **Password or key auth** — SSH keys by default; optional password auth via `sshpass` (passed through the `SSHPASS` environment variable, never on the command line).
@@ -64,11 +72,24 @@ python3 -m venv .venv
 
 ## Usage
 
-1. **Add folder** — pick the local folder, enter the SSH host, port, user, and remote path. Leave the password empty to use your SSH key (recommended). If `unison` lives outside the remote's non-interactive `PATH`, set its full path in *Remote unison*.
+1. **Add folder** — pick the local folder, enter the SSH host, port, user, and remote path. Leave the password empty to use your SSH key (recommended), and press *Test connection* before saving. If `unison` lives outside the remote's non-interactive `PATH`, set its full path in *Remote unison*.
 2. **Sync** — run a one-shot synchronization for that pair.
 3. **Watch** — toggle continuous sync. The button stays green while the daemon is active; it survives connection drops and can be stopped by clicking again.
-4. **Ignores** — edit exclusion patterns by hand or through the wizard.
-5. Use the toolbar to sync/watch **all** pairs or just the **checked** ones, and **Stop all** to shut everything down.
+4. **Conflicts** — when a card shows *N conflicts to settle*, pick which version to keep. A watch pauses while the dialog is open.
+5. **Ignores** — edit exclusion patterns by hand or through the wizard.
+6. Use the toolbar to sync/watch **all** pairs or just the **checked** ones, and **Stop all** to shut everything down.
+
+### One-way pairs
+
+| | Two-way | One-way |
+|---|---|---|
+| New file on the source | copied | copied |
+| New file on the target | copied back | left alone |
+| File changed on the target | copied back | **overwritten** by the source; the last 5 versions are kept in `~/.unison/backup` on the target |
+| File deleted on the source | held until you confirm (guard on) | stays on the target |
+| File deleted on the target | held until you confirm (guard on) | copied again |
+
+The source is never written to. A one-way copy never deletes, so it is not an exact mirror. Versions of UnisonMaster before this feature do not know it and would sync such a pair both ways.
 
 ### How the Unison command is built
 
@@ -76,9 +97,14 @@ This is what actually runs. The log shows a one-line summary instead; use *Copy 
 
 ```
 unison <local> ssh://<user>@<host>:<port>/<remote> \
-    -batch -auto -prefer newer -times \
+    -batch -auto \
+    [-nodeletion <local> -nodeletion <remote>] \
+    [-force <source> -nodeletion <both> -nocreation <source> -noupdate <source>
+     -backup "Name *" -backuploc central -maxbackups 5] \
+    -times \
     -sshargs "-o StrictHostKeyChecking=accept-new
               -o ControlMaster=auto -o ControlPath=<runtime>/um-%C -o ControlPersist=600
+              -o ConnectTimeout=15
               -o ServerAliveInterval=10 -o ServerAliveCountMax=3
               [-o Ciphers=^aes128-gcm@openssh.com,aes256-gcm@openssh.com]
               [-o Compression=yes]" \
@@ -89,7 +115,7 @@ unison <local> ssh://<user>@<host>:<port>/<remote> \
     [-repeat watch | -repeat 30]
 ```
 
-ControlMaster sockets live in `$XDG_RUNTIME_DIR/unisonmaster` (fallback: `~/.config/UnisonMaster/sockets`). The bracketed options come from the *Settings* dialog.
+ControlMaster sockets live in `$XDG_RUNTIME_DIR/unisonmaster` (fallback: `~/.config/UnisonMaster/sockets`). The bracketed options come from the *Settings* dialog and the pair; the `-force` group is the one-way copy.
 
 ## Configuration
 
@@ -97,8 +123,9 @@ Everything lives in `~/.config/UnisonMaster/`:
 
 | File | Contents |
 |---|---|
-| `profiles.json` | folder pairs (local path, host, user, port, ignores, …) — chmod `600`, since it may contain passwords |
+| `profiles.json` | folder pairs (local path, host, user, port, ignores, …) — chmod `600`, since it may contain passwords. Entries the app cannot use are kept, and a file that is damaged or was edited while the app ran is renamed to `profiles.json.kept-<date>` instead of overwritten |
 | `settings.json` | global transfer settings (compression, ciphers, parallel transfers, large-file resume) — created the first time you save the *Settings* dialog; until then built-in defaults apply |
+| `instance.lock`, `instance.sock` | single-instance lock and the socket that raises the running window |
 | `check.svg` | generated stylesheet asset, not user configuration |
 | `gitignore/` | cached github/gitignore catalog and templates for the ignore packs (refreshed weekly, works offline once populated) |
 
@@ -122,7 +149,8 @@ src/unisonmaster/
 ├── config.py       # config paths, profile persistence, generated assets
 ├── style.py        # dark theme (QSS)
 ├── unison_cmd.py   # shared unison/ssh command builders (roots, flags, sshpass)
-├── dialogs.py      # ProfileDialog, IgnoresDialog
+├── pair_check.py   # form checks, code preset, Git detection, connection probe
+├── dialogs.py      # ProfileDialog, IgnoresDialog, SettingsDialog
 ├── wizard.py       # IgnoreWizardDialog + IgnorePacksDialog (ignore builders)
 ├── gitignore_db.py # github/gitignore catalog: fetch, cache, convert to Unison
 ├── conflicts.py    # ConflictsDialog — scan, list and resolve conflicts

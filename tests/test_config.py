@@ -249,3 +249,17 @@ def test_symlinked_config_stays_a_symlink(cfg, tmp_path):
     cfg.save_profiles([PROFILE])
     assert cfg.CONFIG_FILE.is_symlink()
     assert json.loads(target.read_text()) == [PROFILE]
+
+
+def test_failed_save_puts_a_damaged_file_back(tmp_path, monkeypatch):
+    config.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.CONFIG_FILE.write_text("[{ broken")
+    config.load_profiles()
+
+    def full(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config, "_atomic_write_text", full)
+    with pytest.raises(OSError):
+        config.save_profiles([])
+    assert config.CONFIG_FILE.read_text() == "[{ broken"

@@ -213,10 +213,11 @@ class ConflictsDialog(QDialog):
 
     def _collect_scan_output(self, proc: QProcess):
         self._scan_out += bytes(proc.readAllStandardOutput())
-        if self._scan_out.endswith(b"Press return to continue.[<ret>] "):
+        end = self._scan_out[-60:]  # the listing can run to megabytes
+        if end.endswith(b"Press return to continue.[<ret>] "):
             # the note about a pair that was never synced
             proc.write(b"\n")
-        elif re.search(rb"\[[^\]\n]*\] $", self._scan_out):  # the first item's prompt
+        elif re.search(rb"\[[^\]\n]*\] $", end):  # the first item's prompt
             # list every pending change tersely, then quit WITHOUT propagating
             proc.write(b"L\nq\n")
             proc.closeWriteChannel()
@@ -400,7 +401,7 @@ class ConflictsDialog(QDialog):
         if self._busy():
             return
         dates = self._date_only()
-        others = [rel for rel in self.conflicts if rel not in set(dates)]
+        others = list(self.conflicts.keys() - set(dates))
         self._run_jobs(f"Settling {len(dates)} date-only differences",
                        [settle_dates_args(self.profile, others)])
 

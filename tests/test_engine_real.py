@@ -184,8 +184,8 @@ def test_no_restart_while_a_dialog_holds_the_pair(lab, row, wait_until):
 
 def test_accented_names_split_across_reads_stay_whole(row):
     class Chunks:
-        parts = ["  skipped: ação (would delete a file with nodeletion set)\n".encode()[:12],
-                 "  skipped: ação (would delete a file with nodeletion set)\n".encode()[12:]]
+        parts = ["  skipped: ação (would delete a file with nodeletion set)\n".encode()[:13],
+                 "  skipped: ação (would delete a file with nodeletion set)\n".encode()[13:]]
 
         def readAllStandardOutput(self):
             return self.parts.pop(0)
