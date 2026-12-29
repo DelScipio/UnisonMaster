@@ -306,3 +306,15 @@ def test_backup_args_use_local_copies_only():
     assert args[args.index("-backuploc") + 1] == "local"
     assert "-backupdir" not in args
     assert "$VERSION" in args[args.index("-backupprefix") + 1]  # unison exits 3 without it
+
+
+def test_control_dir_skips_folders_that_cannot_share_a_connection(tmp_path, monkeypatch):
+    # Unraid's user shares: the socket is created, but nobody can connect to it
+    real = uc._holds_sockets
+    assert real(tmp_path) and not list(tmp_path.iterdir())
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "share"))
+    monkeypatch.setattr(uc, "CONFIG_DIR", tmp_path / "share" / "config")
+    monkeypatch.setattr(uc.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(uc, "_holds_sockets", lambda p: "share" not in p.parts and real(p))
+    chosen = uc._control_dir()
+    assert chosen.parent == tmp_path and chosen.stat().st_mode & 0o777 == 0o700

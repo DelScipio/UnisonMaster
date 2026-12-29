@@ -4,9 +4,11 @@ import glob
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment
@@ -32,22 +34,49 @@ def roots(profile: dict) -> list[str]:
     ]
 
 
+def _holds_sockets(path: Path) -> bool:
+    """Whether ssh can share a connection through path. It binds the socket
+    under a temporary name and hard-links it, which some network and FUSE
+    filesystems (Unraid's, for one) accept but then refuse connections."""
+    tmp, link = path / f"probe{os.getpid()}", path / f"probe{os.getpid()}l"
+    try:
+        with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+            server.bind(str(tmp))
+            server.listen(1)
+            os.link(tmp, link)
+            tmp.unlink()
+            client.settimeout(2)
+            client.connect(str(link))
+        return True
+    except OSError:
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+        link.unlink(missing_ok=True)
+
+
+@lru_cache
+def _pick_control_dir(runtime: str | None, config_dir: Path) -> Path:
+    fallback = config_dir / "sockets"
+    shared_tmp = Path(tempfile.gettempdir()) / f"unisonmaster-{os.getuid()}"
+    for path in ([Path(runtime) / "unisonmaster"] if runtime else []) + [fallback, shared_tmp]:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            # anyone can create names in /tmp: only use a folder that is ours
+            if path.is_symlink() or path.stat().st_uid != os.getuid():
+                continue
+            path.chmod(0o700)
+        except OSError:
+            continue  # containers often set XDG_RUNTIME_DIR but not the folder
+        if _holds_sockets(path):
+            return path
+    return fallback
+
+
 def _control_dir() -> Path:
     """Directory for ssh ControlMaster sockets (must not contain spaces:
     unison splits the -sshargs string on whitespace)."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime:
-        path = Path(runtime) / "unisonmaster"
-        try:
-            path.mkdir(parents=True, exist_ok=True)
-            path.chmod(0o700)
-            return path
-        except OSError:
-            pass  # containers often set the variable but not the folder
-    path = CONFIG_DIR / "sockets"
-    path.mkdir(parents=True, exist_ok=True)
-    path.chmod(0o700)
-    return path
+    return _pick_control_dir(os.environ.get("XDG_RUNTIME_DIR"), CONFIG_DIR)
 
 
 def ssh_base_options(settings: dict) -> list[str]:

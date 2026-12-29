@@ -115,7 +115,7 @@ unison <local> ssh://<user>@<host>:<port>/<remote> \
     [-repeat watch | -repeat 30]
 ```
 
-ControlMaster sockets live in `$XDG_RUNTIME_DIR/unisonmaster` (fallback: `~/.config/UnisonMaster/sockets`). The bracketed options come from the *Settings* dialog and the pair; the `-force` group is the one-way copy.
+ControlMaster sockets live in `$XDG_RUNTIME_DIR/unisonmaster` (or `~/.config/UnisonMaster/sockets`, or `/tmp/unisonmaster-<uid>` where those folders cannot hold sockets). The bracketed options come from the *Settings* dialog and the pair; the `-force` group is the one-way copy.
 
 ## Configuration
 
@@ -129,7 +129,7 @@ Everything lives in `~/.config/UnisonMaster/`:
 | `check.svg` | generated stylesheet asset, not user configuration |
 | `gitignore/` | cached github/gitignore catalog and templates for the ignore packs (refreshed weekly, works offline once populated) |
 
-Outside that directory: Unison keeps its own replica state in `~/.unison/`, and the temporary SSH ControlMaster sockets go to `$XDG_RUNTIME_DIR/unisonmaster/` (fallback: `~/.config/UnisonMaster/sockets/`).
+Outside that directory: Unison keeps its own replica state in `~/.unison/`, and the temporary SSH ControlMaster sockets go to `$XDG_RUNTIME_DIR/unisonmaster/` (or `~/.config/UnisonMaster/sockets/`, or `/tmp/unisonmaster-<uid>/`).
 
 > **Security note:** prefer SSH key authentication and leave the password field empty. Stored passwords are kept in plain text in the config file, readable only by your user.
 
