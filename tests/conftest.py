@@ -1,9 +1,13 @@
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# config paths and generated icons derive from the home at import time
+_home = tempfile.TemporaryDirectory(prefix="um-tests")
+os.environ["HOME"] = _home.name
 
 import pytest
 from PySide6.QtWidgets import QApplication
