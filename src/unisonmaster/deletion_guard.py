@@ -42,27 +42,32 @@ def deletion_direction(local_root: str, rel: str) -> str:
 
 
 def _base_args(profile: dict) -> list[str]:
-    # Destructive reruns only: the loser of a -force restore or an approved
-    # apply is preserved as a local versioned copy (see backup_args).
-    return roots(profile) + ["-batch", "-auto"] + common_args(profile) + backup_args()
+    """Reruns that settle items the user reviewed.
+
+    -confirmbigdel=false: unison aborts (exit 3, "Unison may delete
+    everything below these paths") whenever a -path target is missing on one
+    side, whichever way it would be resolved — so without it neither applying
+    a deletion nor restoring one works. Every caller either limits the run
+    with -path or guards the surviving root with -nodeletion.
+
+    The losing version is kept as a local versioned copy (see backup_args).
+    """
+    return (roots(profile) + ["-batch", "-auto", "-confirmbigdel=false"]
+            + common_args(profile) + backup_args())
+
 
 def apply_deletion_args(profile: dict, rels: list[str]) -> list[str]:
-    """Propagate held deletions: rerun without -nodeletion, limited to rels.
-
-    -confirmbigdel=false so applying a held deletion of a whole directory
-    subtree isn't blocked by unison's big-delete safety (which aborts with
-    exit 3, "Unison may delete everything below these paths"). The user has
-    already reviewed the held items in the dialog and explicitly chose to
-    apply the deletion, and the run is -path-scoped to exactly those rels.
-    """
-    args = _base_args(profile) + ["-confirmbigdel=false"]
+    """Propagate held deletions: rerun without -nodeletion, limited to rels."""
+    args = _base_args(profile)
     for rel in rels:
         args += ["-path", rel]
     return args
 
 
 def restore_args(profile: dict, direction: str, rels: list[str]) -> list[str]:
-    """Copy held items back from the side that still has them."""
+    """Make the side that still has rels win. direction names the side that
+    LOST them (deletion_direction), so "remote" forces the local root. The
+    Conflicts dialog uses it too, to make the side the user picked win."""
     if direction not in ("remote", "local"):
         raise ValueError(f"restore_args: direction must be 'remote' or 'local', got {direction!r}")
     the_roots = roots(profile)
@@ -89,14 +94,12 @@ def wipe_recovery_args(profile: dict, survivor_root: str, wiped_root: str) -> li
     Correct-detection case: restore is pure creations into an empty root,
     exits 0, nothing is ever a "deletion" so -nodeletion is a no-op there.
     """
-    return (_base_args(profile) + ["-force", survivor_root]
-            + ["-confirmbigdel=false", "-nodeletion", wiped_root])
+    return _base_args(profile) + ["-force", survivor_root, "-nodeletion", wiped_root]
 
 
 def wipe_delete_all_args(profile: dict) -> list[str]:
     """One-shot rerun that lets the whole-replica deletion through."""
-    return (roots(profile) + ["-batch", "-auto", "-confirmbigdel=false"]
-            + common_args(profile) + backup_args())
+    return _base_args(profile)
 
 
 def resolution_jobs(

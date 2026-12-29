@@ -1,4 +1,7 @@
 import os
+import shutil
+import subprocess
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -10,3 +13,81 @@ from PySide6.QtWidgets import QApplication
 def qapp():
     app = QApplication.instance() or QApplication([])
     yield app
+
+
+# Stands in for ssh: drops the options and runs the "remote" command here,
+# with its own HOME, so real unison client/server runs need no sshd.
+# $FAKE_SSH_FAIL holds a file: while it exists the "server" is unreachable
+# and its text is what ssh prints.
+FAKE_SSH = """#!/bin/sh
+[ -e "$FAKE_SSH_FAIL" ] && { cat "$FAKE_SSH_FAIL" >&2; exit 255; }
+host=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-p|-l|-e) shift 2;;
+    -*) shift;;
+    *) [ -n "$host" ] && break; host=$1; shift;;
+  esac
+done
+export HOME="$FAKE_REMOTE_HOME" UNISON="$FAKE_REMOTE_HOME/.unison"
+cd "$HOME" && exec sh -c "$*"
+"""
+
+
+class Lab:
+    """One throwaway pair (a = local, b = "remote") driven by real unison."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.a, self.b = tmp_path / "a", tmp_path / "b"
+        self.remote_home = tmp_path / "remote-home"
+        self.fail_file = tmp_path / "offline"
+        bin_dir = tmp_path / "bin"
+        for d in (self.a, self.b, self.remote_home, bin_dir, tmp_path / "home"):
+            d.mkdir()
+        ssh = bin_dir / "ssh"
+        ssh.write_text(FAKE_SSH)
+        ssh.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("UNISON", str(tmp_path / "unison"))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+        monkeypatch.setenv("FAKE_REMOTE_HOME", str(self.remote_home))
+        monkeypatch.setenv("FAKE_SSH_FAIL", str(self.fail_file))
+        self.ssh = str(ssh)
+        self.profile = {
+            "name": "Lab", "local": str(self.a), "user": "dev", "host": "example",
+            "port": 22, "remote": str(self.b), "ignores": [],
+        }
+
+    def run(self, args):
+        """Run unison with args to completion; returns (exit code, output)."""
+        done = subprocess.run(
+            ["unison", *args, "-sshcmd", self.ssh], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        return done.returncode, done.stdout
+
+    @staticmethod
+    def tree(root):
+        """{relative path: content} of every regular file under root."""
+        return {str(p.relative_to(root)): p.read_text()
+                for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    if not shutil.which("unison"):
+        pytest.skip("unison is not installed")
+    import unisonmaster.config as config
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    return Lab(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def wait_until(qapp):
+    def wait(condition, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            assert time.monotonic() < deadline, "timed out waiting"
+            qapp.processEvents()
+            time.sleep(0.01)
+    return wait

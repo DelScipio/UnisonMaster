@@ -75,11 +75,14 @@ def backup_args() -> list[str]:
     interpreted on the remote host and break or pollute real syncs).
     Routine syncs never carry these flags, so unchanged files cost nothing.
     $VERSION in the prefix is mandatory: unison aborts (exit 3) without it.
+
+    No -copyonconflict: it adds a second, visible "f (conflict on <date>)"
+    copy that the next sync then spreads to both sides.
     """
-    return ["-copyonconflict",
-            "-backup", "Name *",
+    return ["-backup", "Name *",
             "-backuploc", "local", "-backupprefix", BACKUP_PREFIX + "$VERSION.",
             "-maxbackups", "5"]
+
 
 def common_args(profile: dict) -> list[str]:
     """Flags shared by every unison invocation (sync, watch, scan, resolve)."""
@@ -98,6 +101,7 @@ def common_args(profile: dict) -> list[str]:
     # reserved by this tool, so ignoring it cannot hide user files.
     args += ["-ignore", f"Name {BACKUP_PREFIX}*"]
     return args
+
 
 def deletion_guard_args(profile: dict) -> list[str]:
     """-nodeletion on both roots: unison never propagates a deletion by

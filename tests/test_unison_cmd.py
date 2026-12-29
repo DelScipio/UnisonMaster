@@ -302,7 +302,7 @@ def test_build_argv_carries_no_remote_breaking_absolute_paths(settings):
 
 def test_backup_args_use_local_copies_only():
     args = uc.backup_args()
-    assert "-copyonconflict" in args
+    assert "-copyonconflict" not in args  # leaves copies that sync to both sides
     assert args[args.index("-backuploc") + 1] == "local"
     assert "-backupdir" not in args
     assert "$VERSION" in args[args.index("-backupprefix") + 1]  # unison exits 3 without it

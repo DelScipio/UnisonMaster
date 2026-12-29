@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
 )
 
 from .config import load_settings
+from .deletion_guard import restore_args
 from .unison_cmd import (
-    backup_args, cleanup_wrapper, common_args, prepare_unison_process, process_env_and_sshcmd,
+    cleanup_wrapper, common_args, prepare_unison_process, process_env_and_sshcmd,
     roots, ssh_base_options,
 )
 
@@ -323,11 +324,7 @@ class ConflictsDialog(QDialog):
             if box.exec() != QMessageBox.StandardButton.Yes:
                 return
         p = self.profile
-        the_roots = roots(p)
-        force_root = the_roots[0] if direction == "local" else the_roots[1]
-        args = the_roots + ["-batch", "-auto"] + common_args(p) + backup_args() + ["-force", force_root]
-        for rel in paths:
-            args += ["-path", rel]
+        args = restore_args(p, "remote" if direction == "local" else "local", paths)
 
         proc, wrapper, extra = prepare_unison_process(self, p)
         if wrapper:
