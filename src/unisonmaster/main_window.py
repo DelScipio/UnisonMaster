@@ -1,22 +1,27 @@
 """Main window: toolbar, folder-pair list, and log console."""
 
+import shutil
+import time
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QSplitter, QVBoxLayout, QWidget,
+    QApplication, QDialog, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QScrollArea, QSplitter, QSystemTrayIcon, QVBoxLayout,
+    QWidget,
 )
 
 from .config import (
-    CONFIG_FILE, load_profiles, load_settings, profiles_unreadable, save_profiles,
+    APP_ICON_SVG, CONFIG_FILE, load_profiles, load_settings, profiles_unreadable, save_profiles,
     save_settings, skipped_profiles,
 )
+from .deletion_guard import stop_job
 from .dialogs import ProfileDialog, SettingsDialog
 from .log_model import LogEvent
 from .log_panel import LogPanel
 from .profile_row import ProfileRow
+from .sync_engine import STOP_GRACE_MS
 
 PROGRESS_CYCLE_MS = 4000  # how often the status bar rotates between active syncs
 
@@ -61,7 +66,7 @@ class MainWindow(QMainWindow):
         stop_all_btn.setShortcut("Ctrl+.")
         stop_all_btn.setToolTip("Stop every running sync and watch (Ctrl+.)")
 
-        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.quit)
 
         toolbar = QHBoxLayout()
         toolbar.addWidget(add_btn)
@@ -85,11 +90,18 @@ class MainWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(rows_container)
 
+        self.no_unison_label = QLabel(
+            "⚠ Unison is not installed on this computer, so nothing can sync. Install "
+            "the “unison” package (or put the program in ~/.local/bin).")
+        self.no_unison_label.setObjectName("banner")
+        self.no_unison_label.setWordWrap(True)
+
         self.log_panel = LogPanel()
 
         top = QWidget()
         top_layout = QVBoxLayout(top)
         top_layout.addLayout(toolbar)
+        top_layout.addWidget(self.no_unison_label)
         top_layout.addWidget(scroll)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -118,6 +130,10 @@ class MainWindow(QMainWindow):
         for profile in self.profiles:
             self._add_row(profile)
         self.update_toolbar()
+        self._check_unison()
+        self._tray: QSystemTrayIcon | None = None
+        self._told_about_tray = False
+        self._update_tray()
 
         skipped = skipped_profiles()
         if skipped:
@@ -135,6 +151,7 @@ class MainWindow(QMainWindow):
 
     def add_profile(self):
         dlg = ProfileDialog(self)
+        dlg.others = self.profiles
         if dlg.exec():
             profile = dlg.profile()
             self.profiles.append(profile)
@@ -147,6 +164,7 @@ class MainWindow(QMainWindow):
             # over the stored ones: keys written by a newer version survive
             if self._save(save_settings, {**load_settings(), **dlg.settings()}):
                 self.log("Settings saved; they apply the next time a sync or watch starts.")
+            self._update_tray()
 
     def _build_empty_panel(self) -> QWidget:
         title = QLabel("No folders yet")
@@ -320,9 +338,80 @@ class MainWindow(QMainWindow):
             when=datetime.now().timestamp(), pair=pair, level=level, message=message
         ))
 
+    # ---------- start, background and quit ----------
+
+    def start_autostart(self):
+        """Start the watches of the pairs that ask for it."""
+        for row in self.rows:
+            if row.profile.get("autostart") is True:
+                row.start_watch()
+
+    def _check_unison(self):
+        self.no_unison_label.setVisible(shutil.which("unison") is None)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # it may have been installed since
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self._check_unison()
+
+    def bring_to_front(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _update_tray(self):
+        """A tray icon exists while "keep syncing" is on."""
+        if not load_settings()["keep_running"]:
+            if self._tray:
+                self._tray.hide()
+                self._tray = None
+            return
+        if self._tray:
+            return
+        menu = QMenu(self)
+        menu.addAction("Show UnisonMaster", self.bring_to_front)
+        menu.addAction("Stop all", self.stop_all)
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit)
+        self._tray = QSystemTrayIcon(QIcon(str(APP_ICON_SVG)), self)
+        self._tray.setToolTip("UnisonMaster")
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(
+            lambda reason: reason == QSystemTrayIcon.ActivationReason.Trigger
+            and self.bring_to_front())
+        self._tray.show()
+
     def closeEvent(self, event):
+        if load_settings()["keep_running"]:
+            event.ignore()
+            self._to_background()
+        elif self._confirm_quit():
+            event.accept()
+            self.shutdown()
+        else:
+            event.ignore()
+
+    def _to_background(self):
+        self._update_tray()
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.showMinimized()  # hidden, there would be no way back
+            return
+        self.hide()
+        if not self._told_about_tray:
+            self._told_about_tray = True
+            self._tray.showMessage(
+                "UnisonMaster keeps running", "Quit it from this icon's menu.")
+
+    def quit(self):
+        """Quit for real, even when closing the window only hides it."""
+        if self._confirm_quit():
+            self.shutdown()
+
+    def _confirm_quit(self) -> bool:
         active = [r.display_name() for r in self.rows
-                  if r.process or r.watch_btn.isChecked()]
+                  if r.engine.is_busy() or r.watch_btn.isChecked()]
         message = "Quit UnisonMaster?"
         if active:
             message += ("\n\nActive syncs will be stopped for:\n  • "
@@ -332,10 +421,19 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel if active else QMessageBox.StandardButton.Yes,
         )
-        if answer != QMessageBox.StandardButton.Yes:
-            event.ignore()
-            return
+        return answer == QMessageBox.StandardButton.Yes
+
+    def shutdown(self, ms: int = STOP_GRACE_MS):
+        """Stop everything for good and leave, giving unison up to ms to tidy
+        up. Killing it would leave partial copies in the synced folders."""
+        self.hide()
         for row in self.rows:
-            if row.process:
-                row.stop()
-        event.accept()
+            row.engine.shutdown()
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, QDialog) and widget.isVisible():
+                widget.done(0)  # stops the unison a dialog is running
+        deadline = time.monotonic() + ms / 1000
+        for row in self.rows:
+            stop_job(row.engine.job)
+            row.engine.wait_stopped(max(0, int((deadline - time.monotonic()) * 1000)))
+        QApplication.quit()

@@ -146,3 +146,75 @@ def test_saving_settings_keeps_keys_from_a_newer_version(window, monkeypatch):
     monkeypatch.setattr(mw.SettingsDialog, "exec", lambda self: True)
     window.open_settings()
     assert saved == [{**DEFAULT_SETTINGS, "future": 1}]
+
+
+# ---------- start, background, quit ----------
+
+
+@pytest.fixture
+def quits(monkeypatch):
+    calls = []
+    monkeypatch.setattr(mw.QApplication, "quit", lambda: calls.append(1))
+    return calls
+
+
+def _answer(monkeypatch, button):
+    asked = []
+    monkeypatch.setattr(mw.QMessageBox, "question",
+                        lambda *a, **k: asked.append(a[2]) or button)
+    return asked
+
+
+def test_only_autostart_pairs_start(window, monkeypatch):
+    for name, value in (("yes", True), ("no", False), ("old", None), ("odd", "false")):
+        profile = {**PROFILE, "name": name, "autostart": value}
+        window._add_row(profile)
+    started = []
+    monkeypatch.setattr(mw.ProfileRow, "start_watch",
+                        lambda row: started.append(row.display_name()))
+    window.start_autostart()
+    assert started == ["yes"]
+
+
+def test_closing_quits_by_default(window, quits, monkeypatch):
+    window.show()
+    asked = _answer(monkeypatch, mw.QMessageBox.StandardButton.Cancel)
+    assert not window.close() and not quits and asked == ["Quit UnisonMaster?"]
+    _answer(monkeypatch, mw.QMessageBox.StandardButton.Yes)
+    assert window.close() and quits
+
+
+@pytest.mark.parametrize("tray", [True, False])
+def test_keep_running_hides_or_minimises(window, quits, monkeypatch, tray):
+    settings = {**DEFAULT_SETTINGS, "keep_running": True}
+    monkeypatch.setattr(mw, "load_settings", lambda: settings)
+    monkeypatch.setattr(mw.QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: tray))
+    asked = _answer(monkeypatch, mw.QMessageBox.StandardButton.Yes)
+    window.show()
+    window.close()
+    assert not quits and not asked
+    assert window.isVisible() != tray and window.isMinimized() != tray
+    window.bring_to_front()
+    assert window.isVisible() and not window.isMinimized()
+    window.quit()  # Ctrl+Q and the tray menu still quit
+    assert quits
+
+
+def test_shutdown_ends_everything_and_nothing_restarts(
+        lab, window, quits, wait_until, monkeypatch):
+    window._add_row(lab.profile)
+    row = window.rows[-1]
+    row.start_watch()
+    wait_until(lambda: row.current_state() == "watching")
+    monkeypatch.setattr("unisonmaster.profile_row.ConflictsDialog.exec",
+                        lambda dlg: (dlg.show(), window.shutdown()))
+    row.manage_conflicts()  # quitting while the dialog scans, watch paused
+    assert quits and row.process is None
+    assert not row.engine._retry_timer.isActive()
+
+
+def test_missing_unison_shows_a_banner(window, monkeypatch, tmp_path):
+    assert window.no_unison_label.isHidden() == bool(mw.shutil.which("unison"))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    window._check_unison()
+    assert not window.no_unison_label.isHidden()
