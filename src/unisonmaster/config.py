@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "UnisonMaster"
@@ -40,21 +41,69 @@ _APP_ICON = (
 
 # a profile is usable only if it carries the roots ProfileRow dereferences
 REQUIRED_PROFILE_KEYS = ("local", "host", "user", "port", "remote")
+
 _last_skipped = 0
+# entries load_profiles() could not use (bad edit, or written by another
+# version); save_profiles() writes them back so they are never lost
+_unusable: list = []
+# (mtime, size) of each JSON file as this process last read or wrote it;
+# see _write_json
+_known: dict[Path, tuple[int, int]] = {}
 
 
-def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _read_json(path: Path):
+    """The parsed file, or None when it is missing or unreadable."""
+    before = _stamp(path)
+    try:
+        # -sig: a file saved by a Windows editor may start with a BOM
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        _known.pop(path, None)
+        return None
+    if before:
+        _known[path] = before
+    return data
+
+
+def _write_json(path: Path, data, *, mode: int = 0o666) -> Path | None:
+    """Save data, never destroying content this process has not read: a file
+    that is corrupt, or was edited behind our back, is renamed first.
+    Returns the renamed file, if any."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    kept = None
+    on_disk = _stamp(path)
+    if on_disk and on_disk != _known.get(path):
+        kept = path.with_name(f"{path.name}.kept-{datetime.now():%Y%m%d-%H%M%S}")
+        os.replace(path, kept)
+    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False), mode=mode)
+    stamp = _stamp(path)
+    if stamp:
+        _known[path] = stamp
+    return kept
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o666) -> None:
     """Write text via a temp sibling + os.replace, so a crash or full disk
     can never leave a truncated file behind (the same pattern gitignore_db
     uses for its cache). The temp file lives in the same directory so the
-    rename is atomic on one filesystem. mode (e.g. 0o600) is applied to the
-    temp file BEFORE the replace, closing the world-readable window that a
-    write-then-chmod sequence leaves open for password-bearing files."""
+    rename is atomic on one filesystem, and is created with mode (e.g. 0o600)
+    so a password-bearing file is at no point readable by others."""
+    path = Path(os.path.realpath(path))  # keep a symlinked dotfile a symlink
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
     try:
-        tmp.write_text(text, encoding="utf-8")
-        if mode is not None:
-            tmp.chmod(mode)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())  # or a power cut can leave an empty file
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -88,48 +137,80 @@ def ensure_assets() -> None:
     _write_if_changed(APP_ICON_SVG, _APP_ICON)
 
 
+def _usable_profile(entry) -> dict | None:
+    """entry with its harmless quirks normalised, or None if a pair cannot be
+    built from it."""
+    if not isinstance(entry, dict) or any(k not in entry for k in REQUIRED_PROFILE_KEYS):
+        return None
+    p = dict(entry)
+    if isinstance(p["port"], str) and p["port"].isdigit():
+        p["port"] = int(p["port"])
+    for key in ("name", "password", "servercmd"):
+        if key in p and p[key] is None:
+            p[key] = ""
+    if p.get("ignores") is None:
+        p["ignores"] = []
+    texts = [p[k] for k in ("local", "host", "user", "remote")]
+    ok = (all(isinstance(t, str) and t for t in texts)
+          and type(p["port"]) is int and 0 < p["port"] < 65536
+          and all(isinstance(p.get(k, ""), str) for k in ("name", "password", "servercmd"))
+          and isinstance(p["ignores"], list)
+          and all(isinstance(i, str) for i in p["ignores"]))
+    if not ok:
+        return None
+    if type(p.get("last_sync")) not in (int, float):
+        p.pop("last_sync", None)
+    return p
+
+
 def load_profiles() -> list[dict]:
-    """Return only well-formed profiles; count and drop malformed ones so a
-    corrupt or hand-edited profiles.json can never crash startup. The file is
-    left untouched — a bad transient edit is not destroyed."""
-    global _last_skipped
-    _last_skipped = 0
-    try:
-        data = json.loads(CONFIG_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
-        return []
+    """Return only well-formed profiles, so a corrupt or hand-edited
+    profiles.json can never crash startup. The file is left untouched, and
+    the entries that could not be used are written back by save_profiles."""
+    global _last_skipped, _unusable
+    _last_skipped, _unusable = 0, []
+    data = _read_json(CONFIG_FILE)
     if not isinstance(data, list):
+        _known.pop(CONFIG_FILE, None)  # not ours: keep it aside on save
         return []
     valid: list[dict] = []
     for entry in data:
-        if isinstance(entry, dict) and all(k in entry for k in REQUIRED_PROFILE_KEYS):
-            valid.append(entry)
+        profile = _usable_profile(entry)
+        if profile is None:
+            _unusable.append(entry)
         else:
-            _last_skipped += 1
+            valid.append(profile)
+    _last_skipped = len(_unusable)
     return valid
 
 
 def skipped_profiles() -> int:
-    """How many entries the most recent load_profiles() dropped as malformed."""
+    """How many entries the most recent load_profiles() could not use."""
     return _last_skipped
 
 
-def save_profiles(profiles: list[dict]) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    # atomic + private-before-replace: the JSON may contain passwords
-    _atomic_write_text(
-        CONFIG_FILE, json.dumps(profiles, indent=2, ensure_ascii=False), mode=0o600)
+def profiles_unreadable() -> bool:
+    """profiles.json exists but the last load_profiles() could not read it."""
+    return CONFIG_FILE.exists() and CONFIG_FILE not in _known
+
+
+def save_profiles(profiles: list[dict]) -> Path | None:
+    """Private (the JSON may contain passwords); returns see _write_json."""
+    return _write_json(CONFIG_FILE, profiles + _unusable, mode=0o600)
 
 
 def load_settings() -> dict:
-    try:
-        data = json.loads(SETTINGS_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
+    data = _read_json(SETTINGS_FILE)
+    if not isinstance(data, dict):
+        _known.pop(SETTINGS_FILE, None)
         data = {}
-    return {**DEFAULT_SETTINGS, **data}
+    # a value of the wrong type (bad edit) falls back to its default; keys
+    # this version does not know are passed through
+    return {**DEFAULT_SETTINGS, **{
+        k: v for k, v in data.items()
+        if k not in DEFAULT_SETTINGS or type(v) is type(DEFAULT_SETTINGS[k])
+    }}
 
 
-def save_settings(settings: dict) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(
-        SETTINGS_FILE, json.dumps(settings, indent=2, ensure_ascii=False))
+def save_settings(settings: dict) -> Path | None:
+    return _write_json(SETTINGS_FILE, settings)

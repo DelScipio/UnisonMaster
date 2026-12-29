@@ -3,6 +3,7 @@
 import pytest
 
 import unisonmaster.main_window as mw
+from unisonmaster.config import DEFAULT_SETTINGS
 
 PROFILE = {
     "name": "Test",
@@ -116,3 +117,32 @@ def test_edit_profile_refreshes_the_log_pair_dropdown(window):
 
     assert window.log_panel.pair_combo.findText("Renamed") >= 0
     assert window.log_panel.pair_combo.findText("Test") < 0
+
+
+# ---------- configuration writes ----------
+
+
+def test_failed_save_is_logged_not_raised(window, monkeypatch):
+    def full(_profiles):
+        raise OSError("disk full")
+    monkeypatch.setattr(mw, "save_profiles", full)
+    window.persist()  # called from the engine: raising would kill the watch
+    assert "disk full" in window.log_panel.view.toPlainText()
+
+
+def test_removing_a_duplicate_pair_removes_that_one(window):
+    window.profiles += [dict(PROFILE), dict(PROFILE)]
+    for profile in list(window.profiles):
+        window._add_row(profile)
+    keep = window.rows[0].profile
+    window.remove_row(window.rows[1])
+    assert len(window.profiles) == 1 and window.profiles[0] is keep
+
+
+def test_saving_settings_keeps_keys_from_a_newer_version(window, monkeypatch):
+    saved = []
+    monkeypatch.setattr(mw, "load_settings", lambda: {**DEFAULT_SETTINGS, "future": 1})
+    monkeypatch.setattr(mw, "save_settings", saved.append)
+    monkeypatch.setattr(mw.SettingsDialog, "exec", lambda self: True)
+    window.open_settings()
+    assert saved == [{**DEFAULT_SETTINGS, "future": 1}]

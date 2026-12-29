@@ -13,6 +13,8 @@ def cfg(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / "profiles.json")
     monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "_unusable", [])
+    monkeypatch.setattr(config, "_known", {})
     return config
 
 
@@ -155,3 +157,95 @@ def test_crashed_save_keeps_previous_settings(cfg, monkeypatch):
     with pytest.raises(OSError):
         cfg.save_settings(cfg.DEFAULT_SETTINGS)
     assert cfg.SETTINGS_FILE.read_text() == before
+
+
+# ---------- nothing is lost on save ----------
+
+
+def test_unusable_entries_survive_the_next_save(cfg):
+    odd = [{"name": "from the future"}, "garbage"]
+    cfg.CONFIG_FILE.write_text(json.dumps([odd[0], PROFILE, odd[1]]))
+    cfg.save_profiles(cfg.load_profiles())
+    assert json.loads(cfg.CONFIG_FILE.read_text()) == [PROFILE, *odd]
+
+
+@pytest.mark.parametrize("content", [b"[{ broken", b"\xff\xfe\x00bad", b'{"local": "/x"}'])
+def test_damaged_profiles_are_kept_aside_when_saving(cfg, content):
+    cfg.CONFIG_FILE.write_bytes(content)
+    assert cfg.load_profiles() == []
+    assert cfg.profiles_unreadable()
+    assert cfg.CONFIG_FILE.read_bytes() == content  # loading changes nothing
+    kept = cfg.save_profiles([PROFILE])
+    assert kept.read_bytes() == content
+    assert cfg.load_profiles() == [PROFILE]
+
+
+def test_profiles_edited_while_running_are_kept_aside(cfg):
+    cfg.save_profiles([PROFILE])
+    edited = json.dumps([{**PROFILE, "name": "edited by hand"}])
+    cfg.CONFIG_FILE.write_text(edited)
+    assert cfg.save_profiles([PROFILE]).read_text() == edited
+
+
+def test_ordinary_saves_keep_nothing_aside(cfg, tmp_path):
+    cfg.save_profiles([PROFILE])
+    cfg.load_profiles()
+    assert cfg.save_profiles([]) is None
+    assert cfg.save_profiles([PROFILE]) is None
+    assert [p.name for p in tmp_path.iterdir()] == ["profiles.json"]
+
+
+@pytest.mark.parametrize("change", [
+    {"port": "abc"}, {"port": True}, {"port": 0}, {"local": 5}, {"host": ""},
+    {"ignores": "Name x"}, {"ignores": [1]}, {"password": 7},
+])
+def test_wrongly_typed_profiles_are_skipped_not_fatal(cfg, change):
+    cfg.CONFIG_FILE.write_text(json.dumps([{**PROFILE, **change}]))
+    assert cfg.load_profiles() == []
+    assert cfg.skipped_profiles() == 1
+
+
+def test_harmless_quirks_are_normalised(cfg):
+    cfg.CONFIG_FILE.write_text(json.dumps(
+        [{**PROFILE, "port": "2222", "ignores": None, "password": None,
+          "last_sync": "never", "future": 1}]))
+    assert cfg.load_profiles() == [{**PROFILE, "ignores": [], "password": "", "future": 1}]
+
+
+@pytest.mark.parametrize("content", [b"[1]", b"null", b"\xff"])
+def test_settings_of_the_wrong_shape_fall_back_to_defaults(cfg, content):
+    cfg.SETTINGS_FILE.write_bytes(content)
+    assert cfg.load_settings() == cfg.DEFAULT_SETTINGS
+    assert cfg.save_settings(cfg.DEFAULT_SETTINGS).read_bytes() == content
+
+
+def test_settings_of_the_wrong_type_use_the_default(cfg):
+    cfg.SETTINGS_FILE.write_text(json.dumps(
+        {"max_threads": "many", "deletion_guard": None, "fast_ciphers": False}))
+    assert cfg.load_settings() == {**cfg.DEFAULT_SETTINGS, "fast_ciphers": False}
+
+
+def test_temp_file_is_never_readable_by_others(cfg, monkeypatch):
+    modes = []
+    real = cfg.os.replace
+
+    def spy(src, dst):
+        modes.append(stat.S_IMODE(src.stat().st_mode))
+        real(src, dst)
+
+    monkeypatch.setattr(cfg.os, "replace", spy)
+    real_fsync = cfg.os.fsync
+    monkeypatch.setattr(cfg.os, "fsync", lambda fd: (
+        modes.append(stat.S_IMODE(cfg.os.fstat(fd).st_mode)), real_fsync(fd)))
+    cfg.save_profiles([PROFILE])
+    assert modes == [0o600, 0o600]
+
+
+def test_symlinked_config_stays_a_symlink(cfg, tmp_path):
+    target = tmp_path / "dotfiles.json"
+    target.write_text("[]")
+    cfg.CONFIG_FILE.symlink_to(target)
+    cfg.load_profiles()
+    cfg.save_profiles([PROFILE])
+    assert cfg.CONFIG_FILE.is_symlink()
+    assert json.loads(target.read_text()) == [PROFILE]

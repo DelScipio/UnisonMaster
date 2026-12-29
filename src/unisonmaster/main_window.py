@@ -10,7 +10,8 @@ from PySide6.QtWidgets import (
 )
 
 from .config import (
-    load_profiles, load_settings, save_profiles, save_settings, skipped_profiles,
+    CONFIG_FILE, load_profiles, load_settings, profiles_unreadable, save_profiles,
+    save_settings, skipped_profiles,
 )
 from .dialogs import ProfileDialog, SettingsDialog
 from .log_model import LogEvent
@@ -121,8 +122,15 @@ class MainWindow(QMainWindow):
         skipped = skipped_profiles()
         if skipped:
             self.log(
-                f"Skipped {skipped} invalid saved profile"
-                f"{'s' if skipped != 1 else ''} in profiles.json."
+                f"Skipped {skipped} invalid saved profile{'s' if skipped != 1 else ''} in "
+                f"{CONFIG_FILE}. Nothing was deleted: fix the file by hand and restart.",
+                level="warn",
+            )
+        elif profiles_unreadable():
+            self.log(
+                f"✕ {CONFIG_FILE} is damaged, so no pairs could be loaded. It is left as "
+                "it is; if you add pairs now, the damaged file is kept under another name.",
+                level="error",
             )
 
     def add_profile(self):
@@ -136,8 +144,9 @@ class MainWindow(QMainWindow):
     def open_settings(self):
         dlg = SettingsDialog(self, load_settings())
         if dlg.exec():
-            save_settings(dlg.settings())
-            self.log("Settings saved; they apply the next time a sync or watch starts.")
+            # over the stored ones: keys written by a newer version survive
+            if self._save(save_settings, {**load_settings(), **dlg.settings()}):
+                self.log("Settings saved; they apply the next time a sync or watch starts.")
 
     def _build_empty_panel(self) -> QWidget:
         title = QLabel("No folders yet")
@@ -182,7 +191,8 @@ class MainWindow(QMainWindow):
 
     def remove_row(self, row: ProfileRow):
         self.report_progress(row, None, "")
-        self.profiles.remove(row.profile)
+        # by identity: list.remove() would drop an equal duplicate instead
+        self.profiles[:] = [p for p in self.profiles if p is not row.profile]
         self.persist()
         self.rows.remove(row)
         self.rows_layout.removeWidget(row)
@@ -235,7 +245,21 @@ class MainWindow(QMainWindow):
             row.stop_watch()
 
     def persist(self):
-        save_profiles(self.profiles)
+        self._save(save_profiles, self.profiles)
+
+    def _save(self, save, data) -> bool:
+        """Run a config writer, reporting trouble in the log. Never raises:
+        persist() is called from the sync engine, where an exception (disk
+        full) would leave a watch neither running nor retrying."""
+        try:
+            kept = save(data)
+        except OSError as exc:
+            self.log(f"✕ Could not save the configuration: {exc}", level="error")
+            return False
+        if kept:
+            self.log(f"The configuration file had been changed outside the app or was "
+                     f"unreadable. That version was kept as {kept}.", level="warn")
+        return True
 
     # ---------- transfer progress (status bar) ----------
 
