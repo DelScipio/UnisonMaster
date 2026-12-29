@@ -1,6 +1,7 @@
 """Configuration paths, profile persistence, and generated assets."""
 
 import json
+import os
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "UnisonMaster"
@@ -39,19 +40,52 @@ _APP_ICON = (
 
 # a profile is usable only if it carries the roots ProfileRow dereferences
 REQUIRED_PROFILE_KEYS = ("local", "host", "user", "port", "remote")
-
 _last_skipped = 0
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    """Write text via a temp sibling + os.replace, so a crash or full disk
+    can never leave a truncated file behind (the same pattern gitignore_db
+    uses for its cache). The temp file lives in the same directory so the
+    rename is atomic on one filesystem. mode (e.g. 0o600) is applied to the
+    temp file BEFORE the replace, closing the world-readable window that a
+    write-then-chmod sequence leaves open for password-bearing files."""
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        if mode is not None:
+            tmp.chmod(mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _write_if_changed(path: Path, text: str) -> None:
+    """Write startup assets only when missing or stale (icons.py already does
+    this for per-icon SVGs): rewriting identical files every launch costs
+    needless writes and needlessly invalidates backups/caches keyed on mtime."""
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
+    path.write_text(text, encoding="utf-8")
 
 
 def ensure_assets() -> None:
     """Write runtime assets referenced by the stylesheet (QSS can't embed SVGs)."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CHECK_SVG.write_text(
+    _write_if_changed(
+        CHECK_SVG,
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
         '<path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke="white" stroke-width="2.2" '
         'fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>'
     )
-    APP_ICON_SVG.write_text(_APP_ICON)
+    _write_if_changed(APP_ICON_SVG, _APP_ICON)
 
 
 def load_profiles() -> list[dict]:
@@ -82,8 +116,9 @@ def skipped_profiles() -> int:
 
 def save_profiles(profiles: list[dict]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(profiles, indent=2, ensure_ascii=False))
-    CONFIG_FILE.chmod(0o600)  # the JSON may contain passwords
+    # atomic + private-before-replace: the JSON may contain passwords
+    _atomic_write_text(
+        CONFIG_FILE, json.dumps(profiles, indent=2, ensure_ascii=False), mode=0o600)
 
 
 def load_settings() -> dict:
@@ -96,4 +131,5 @@ def load_settings() -> dict:
 
 def save_settings(settings: dict) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    SETTINGS_FILE.write_text(json.dumps(settings, indent=2, ensure_ascii=False))
+    _atomic_write_text(
+        SETTINGS_FILE, json.dumps(settings, indent=2, ensure_ascii=False))

@@ -14,13 +14,13 @@ from html import escape
 
 from PySide6.QtCore import QProcess, Qt
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton,
     QScrollArea, QVBoxLayout, QWidget,
 )
 
 from .config import load_settings
 from .unison_cmd import (
-    cleanup_wrapper, common_args, prepare_unison_process, process_env_and_sshcmd,
+    backup_args, cleanup_wrapper, common_args, prepare_unison_process, process_env_and_sshcmd,
     roots, ssh_base_options,
 )
 
@@ -311,10 +311,21 @@ class ConflictsDialog(QDialog):
     def _resolve(self, paths: list[str], direction: str):
         if not paths or self._busy():
             return
+        if len(paths) > 1:
+            arrow = "local ➜ remote" if direction == "local" else "remote ➜ local"
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Resolve all conflicts?")
+            box.setText(f"Overwrite {len(paths)} file(s) ({arrow})?")
+            box.setInformativeText("The losing side is kept as a versioned backup, but review the list first.")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if box.exec() != QMessageBox.StandardButton.Yes:
+                return
         p = self.profile
         the_roots = roots(p)
         force_root = the_roots[0] if direction == "local" else the_roots[1]
-        args = the_roots + ["-batch", "-auto"] + common_args(p) + ["-force", force_root]
+        args = the_roots + ["-batch", "-auto"] + common_args(p) + backup_args() + ["-force", force_root]
         for rel in paths:
             args += ["-path", rel]
 

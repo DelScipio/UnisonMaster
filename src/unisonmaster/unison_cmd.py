@@ -10,6 +10,10 @@ from PySide6.QtCore import QProcess, QProcessEnvironment
 
 from .config import CONFIG_DIR, POLL_INTERVAL_SEC, load_settings
 
+# Reserved prefix for -backuploc local versioned copies. Dotted so backups
+# stay out of sight; globally ignored so they never re-sync (see backup_args).
+BACKUP_PREFIX = ".unison.bak."
+
 # prepended (^) to the client's default cipher list: AES-GCM is much faster
 # than the default chacha20 on CPUs with AES-NI, and old servers still
 # negotiate one of the untouched fallbacks
@@ -62,6 +66,21 @@ def _ssh_options(settings: dict) -> str:
     return " ".join(ssh_base_options(settings))
 
 
+def backup_args() -> list[str]:
+    """Versioned-copy flags for DESTRUCTIVE reruns only (conflict -force,
+    deletion apply/restore, wipe recovery).
+
+    -backuploc local keeps each copy next to its original: no absolute path
+    is ever sent to a remote server (a central -backupdir would be
+    interpreted on the remote host and break or pollute real syncs).
+    Routine syncs never carry these flags, so unchanged files cost nothing.
+    $VERSION in the prefix is mandatory: unison aborts (exit 3) without it.
+    """
+    return ["-copyonconflict",
+            "-backup", "Name *",
+            "-backuploc", "local", "-backupprefix", BACKUP_PREFIX + "$VERSION.",
+            "-maxbackups", "5"]
+
 def common_args(profile: dict) -> list[str]:
     """Flags shared by every unison invocation (sync, watch, scan, resolve)."""
     settings = load_settings()
@@ -75,8 +94,10 @@ def common_args(profile: dict) -> list[str]:
         args += ["-servercmd", profile["servercmd"]]
     for pattern in profile.get("ignores", []):
         args += ["-ignore", pattern]
+    # Never sync local backup copies (see backup_args); the prefix is
+    # reserved by this tool, so ignoring it cannot hide user files.
+    args += ["-ignore", f"Name {BACKUP_PREFIX}*"]
     return args
-
 
 def deletion_guard_args(profile: dict) -> list[str]:
     """-nodeletion on both roots: unison never propagates a deletion by
@@ -96,14 +117,16 @@ def build_argv(
 ) -> list[str]:
     """The complete argv for a sync or watch run of one pair.
 
-    The single place the sync path's flags are decided. Conflict scans and
-    deletion-guard reruns build their own differently shaped invocations from
-    roots()/common_args() instead — they are not syncs and share no ordering
-    with one, so folding them in here would mean one API shaped like none of
-    its four callers.
+    No -prefer flag: files changed on both sides are SKIPPED (exit 1) for the
+    Conflicts dialog instead of silently overwriting the older side. The
+    dialog's -force reruns carry backup_args(), so the loser is preserved
+    with one bulk-confirmed click. Conflict scans and deletion-guard reruns
+    build their own differently shaped invocations from roots()/common_args()
+    instead — they are not syncs and share no ordering with one, so folding
+    them in here would mean one API shaped like none of its four callers.
     """
     args = (roots(profile)
-            + ["-batch", "-auto", "-prefer", "newer"]
+            + ["-batch", "-auto"]
             + deletion_guard_args(profile)
             + common_args(profile))
     if watch:

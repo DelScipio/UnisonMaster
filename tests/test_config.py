@@ -108,3 +108,50 @@ def test_ensure_assets_writes_app_icon(tmp_path, monkeypatch):
     text = (tmp_path / "app-icon.svg").read_text()
     assert text.startswith("<svg")
     assert "</svg>" in text
+
+
+def test_ensure_assets_second_run_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "CHECK_SVG", tmp_path / "check.svg")
+    monkeypatch.setattr(config, "APP_ICON_SVG", tmp_path / "app-icon.svg")
+    config.ensure_assets()
+    marks = {p: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    config.ensure_assets()
+    assert {p: p.stat().st_mtime_ns for p in tmp_path.iterdir()} == marks
+
+
+def test_ensure_assets_repairs_corrupt_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "CHECK_SVG", tmp_path / "check.svg")
+    monkeypatch.setattr(config, "APP_ICON_SVG", tmp_path / "app-icon.svg")
+    config.ensure_assets()
+    (tmp_path / "check.svg").write_text("truncated")
+    config.ensure_assets()
+    assert (tmp_path / "check.svg").read_text().startswith("<svg")
+
+
+def test_save_profiles_leaves_no_temp_behind(cfg, tmp_path):
+    cfg.save_profiles([PROFILE])
+    assert list(tmp_path.glob("*.tmp*")) == []
+    assert cfg.load_profiles() == [PROFILE]
+
+
+def test_crashed_save_keeps_previous_profiles(cfg, monkeypatch):
+    # a kill between write and replace must not truncate profiles.json:
+    # the previous content stays loadable instead of degrading to []
+    cfg.save_profiles([PROFILE])
+    before = cfg.CONFIG_FILE.read_text()
+    monkeypatch.setattr(cfg.os, "replace", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        cfg.save_profiles([])
+    assert cfg.CONFIG_FILE.read_text() == before
+    assert cfg.load_profiles() == [PROFILE]
+
+
+def test_crashed_save_keeps_previous_settings(cfg, monkeypatch):
+    cfg.save_settings({**cfg.DEFAULT_SETTINGS, "max_threads": 5})
+    before = cfg.SETTINGS_FILE.read_text()
+    monkeypatch.setattr(cfg.os, "replace", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        cfg.save_settings(cfg.DEFAULT_SETTINGS)
+    assert cfg.SETTINGS_FILE.read_text() == before

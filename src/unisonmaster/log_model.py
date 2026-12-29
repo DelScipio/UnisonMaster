@@ -33,11 +33,17 @@ class LogEvent:
 # skipped: <path> (would delete a file with nodeletion or nodeletionpartial set)
 _SKIPPED_DELETE_RE = re.compile(r"^\s*skipped: (.+) \(would delete .*\)\s*$")
 
+# skipped: <path> (contents changed on both sides) — both replicas edited the
+# file since the last sync and no -prefer flag picked a winner (verified
+# against unison 2.54.0 output); the user resolves it in the Conflicts dialog
+_SKIPPED_CONFLICT_RE = re.compile(r"^\s*skipped: (.+) \(contents changed on both sides\)\s*$")
+
 # Connected [//johnwick//srv/gamma -> //localhost//home/x/gamma]
 _CONNECTED_RE = re.compile(r"Connected \[//([^/]+)//")
 
 # Synchronization complete at 14:32:15  (12 items transferred, 0 skipped, 0 failed)
 _ITEMS_RE = re.compile(r"\((\d+) items? transferred")
+_SKIPPED_COUNT_RE = re.compile(r"(\d+) skipped")
 
 # [END] <verb> <path>
 _END_VERBS = {
@@ -73,6 +79,12 @@ def skipped_deletion_path(line: str) -> str | None:
     return m.group(1) if m else None
 
 
+def skipped_conflict_path(line: str) -> str | None:
+    """The path in a unison 'skipped: … (contents changed …)' line, if any."""
+    m = _SKIPPED_CONFLICT_RE.match(line)
+    return m.group(1) if m else None
+
+
 def classify(line: str, *, elapsed: float | None = None) -> tuple[str, str] | None:
     """Translate one raw unison line into (level, message).
 
@@ -103,6 +115,10 @@ def classify(line: str, *, elapsed: float | None = None) -> tuple[str, str] | No
     if held is not None:
         return ("warn", f"⚠ Held back deletion of {held}")
 
+    conflict = skipped_conflict_path(s)
+    if conflict is not None:
+        return ("warn", f"⚠ Conflict: {conflict} changed on both sides — open Conflicts to pick a direction")
+
     if "Nothing to do" in s:
         return ("ok", "✓ Already up to date")
 
@@ -113,6 +129,15 @@ def classify(line: str, *, elapsed: float | None = None) -> tuple[str, str] | No
             summary = f"{count} item{'' if count == 1 else 's'}"
         else:
             summary = "done"
+        skipped = _SKIPPED_COUNT_RE.search(s)
+        n_skipped = int(skipped.group(1)) if skipped else 0
+        if n_skipped:
+            # a "successful" run that skipped files is partial: held deletions
+            # get their own badge + prompt, conflicts get the warn line above,
+            # and this summary must not report a green checkmark for either
+            if elapsed is not None:
+                return ("warn", f"⚠ Partial sync — {summary}, {n_skipped} skipped in {elapsed:.1f} s")
+            return ("warn", f"⚠ Partial sync — {summary}, {n_skipped} skipped")
         if elapsed is not None:
             return ("ok", f"✓ Synced — {summary} in {elapsed:.1f} s")
         return ("ok", f"✓ Synced — {summary}")

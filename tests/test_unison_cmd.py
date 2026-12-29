@@ -115,7 +115,7 @@ def test_servercmd_only_when_set(settings):
 def test_ignore_flag_per_pattern(settings):
     profile = {**PROFILE, "ignores": ["Name *.tmp", "Path build"]}
     args = uc.common_args(profile)
-    assert args.count("-ignore") == 2
+    assert args.count("-ignore") == 3  # 2 profile + 1 reserved backup prefix
     assert "Name *.tmp" in args and "Path build" in args
 
 
@@ -232,7 +232,7 @@ def test_sweep_stale_wrappers_never_raises_on_missing_dir(tmp_path, monkeypatch)
 def _expected(profile, watch=False, poll_fallback=False):
     """The composition build_argv replaces, spelled out longhand."""
     args = (uc.roots(profile)
-            + ["-batch", "-auto", "-prefer", "newer"]
+            + ["-batch", "-auto"]
             + uc.deletion_guard_args(profile)
             + uc.common_args(profile))
     if watch:
@@ -281,5 +281,28 @@ def test_build_argv_starts_with_the_two_roots(settings):
 def test_build_argv_carries_profile_ignores(settings):
     profile = {**PROFILE, "ignores": ["Name .git", "Name node_modules"]}
     args = uc.build_argv(profile)
-    assert args.count("-ignore") == 2
+    assert args.count("-ignore") == 3  # 2 profile + 1 reserved backup prefix
     assert "Name .git" in args
+    assert f"Name {uc.BACKUP_PREFIX}*" in args
+
+
+def test_build_argv_never_auto_resolves_conflicts(settings):
+    # files changed on both sides must skip to the Conflicts dialog, never
+    # silently take the newer side: no -prefer flag on the sync path
+    assert "-prefer" not in uc.build_argv(PROFILE)
+    assert "-prefer" not in uc.build_argv(PROFILE, watch=True, poll_fallback=True)
+
+
+def test_build_argv_carries_no_remote_breaking_absolute_paths(settings):
+    # a central -backupdir would be interpreted on the remote host; routine
+    # syncs must not send any such path (backups live in destructive reruns
+    # with -backuploc local instead)
+    assert "-backupdir" not in uc.build_argv(PROFILE)
+
+
+def test_backup_args_use_local_copies_only():
+    args = uc.backup_args()
+    assert "-copyonconflict" in args
+    assert args[args.index("-backuploc") + 1] == "local"
+    assert "-backupdir" not in args
+    assert "$VERSION" in args[args.index("-backupprefix") + 1]  # unison exits 3 without it

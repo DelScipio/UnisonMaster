@@ -75,6 +75,19 @@ def test_skipped_deletion_is_translated():
     assert classify(line) == ("warn", "⚠ Held back deletion of oldset/stale.txt")
 
 
+def test_skipped_conflict_points_at_conflicts_dialog():
+    line = "  skipped: f.txt (contents changed on both sides)"
+    level, message = classify(line)
+    assert level == "warn"
+    assert "f.txt" in message and "Conflicts" in message
+
+
+def test_sync_complete_with_skips_warns_instead_of_green_check():
+    line = "Synchronization complete at 10:25:07  (0 items transferred, 1 skipped, 0 failed)"
+    assert classify(line) == ("warn", "⚠ Partial sync — 0 items, 1 skipped")
+    assert classify(line, elapsed=2.0) == ("warn", "⚠ Partial sync — 0 items, 1 skipped in 2.0 s")
+
+
 # ---------- connection ----------
 
 

@@ -135,6 +135,16 @@ def test_wipe_delete_all_args_disables_confirmbigdel_once(settings):
     assert "-nodeletion" not in args
 
 
+def test_destructive_reruns_keep_local_versioned_copies(settings):
+    # -force restores and approved applies preserve the loser next to its
+    # original; no absolute backupdir is ever sent to the remote host
+    for args in (dg.apply_deletion_args(PROFILE, ["f1.txt"]),
+                 dg.restore_args(PROFILE, "remote", ["f1.txt"]),
+                 dg.wipe_recovery_args(PROFILE, LOCAL_ROOT, REMOTE_ROOT),
+                 dg.wipe_delete_all_args(PROFILE)):
+        assert args[args.index("-backuploc") + 1] == "local"
+        assert "-backupdir" not in args
+
 def test_resolution_jobs_apply_is_one_run_without_force(settings):
     deletions = {"f1.txt": "remote", "old/": "local"}
     jobs = dg.resolution_jobs(PROFILE, deletions, "apply", ["f1.txt", "old/"])

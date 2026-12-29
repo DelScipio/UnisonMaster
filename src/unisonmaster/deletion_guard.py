@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from .log_model import skipped_deletion_path  # re-exported: callers import it from here
-from .unison_cmd import cleanup_wrapper, common_args, prepare_unison_process, roots
+from .unison_cmd import backup_args, cleanup_wrapper, common_args, prepare_unison_process, roots
 
 _WIPE_SNIPPET = "has been completely emptied"
 
@@ -42,8 +42,9 @@ def deletion_direction(local_root: str, rel: str) -> str:
 
 
 def _base_args(profile: dict) -> list[str]:
-    return roots(profile) + ["-batch", "-auto"] + common_args(profile)
-
+    # Destructive reruns only: the loser of a -force restore or an approved
+    # apply is preserved as a local versioned copy (see backup_args).
+    return roots(profile) + ["-batch", "-auto"] + common_args(profile) + backup_args()
 
 def apply_deletion_args(profile: dict, rels: list[str]) -> list[str]:
     """Propagate held deletions: rerun without -nodeletion, limited to rels.
@@ -94,7 +95,8 @@ def wipe_recovery_args(profile: dict, survivor_root: str, wiped_root: str) -> li
 
 def wipe_delete_all_args(profile: dict) -> list[str]:
     """One-shot rerun that lets the whole-replica deletion through."""
-    return roots(profile) + ["-batch", "-auto", "-confirmbigdel=false"] + common_args(profile)
+    return (roots(profile) + ["-batch", "-auto", "-confirmbigdel=false"]
+            + common_args(profile) + backup_args())
 
 
 def resolution_jobs(
@@ -388,6 +390,15 @@ def offer_wipe_recovery(row):
         args = restore_args
         row.main.log(f"[{row.display_name()}] restoring the {wiped} replica from {survivor}.")
     elif clicked is delete_btn:
+        confirm = QMessageBox(row)
+        confirm.setIcon(QMessageBox.Icon.Critical)
+        confirm.setWindowTitle("Delete everything on the other side?")
+        confirm.setText("This permanently deletes all files on the surviving side.")
+        confirm.setInformativeText("Backups are kept for overwritten files, but a whole-replica delete cannot be fully undone. Type-delete is final.")
+        confirm.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        confirm.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if confirm.exec() != QMessageBox.StandardButton.Yes:
+            return
         args = wipe_delete_all_args(p)
         row.main.log(f"[{row.display_name()}] accepting the wipe: emptying the other side.")
     else:
