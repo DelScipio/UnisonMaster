@@ -8,6 +8,7 @@ import re
 import shlex
 import time
 
+from . import config
 from .log_model import fatal_reason, offline_reason
 
 # ---------- the form ----------
@@ -16,8 +17,11 @@ _SYSTEM_DIRS = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
                 "/run", "/sbin", "/sys", "/usr", "/var"}
 _THIS_HOST = ("localhost", "127.0.0.1", "[::1]")
 
+# folder at the top of a cloud account for what syncs overwrite or delete
+BACKUPS = "UnisonMaster backups"
 
-def _overlap(a: str, b: str) -> bool:
+
+def overlap(a: str, b: str) -> bool:
     """Same folder, or one inside the other."""
     a, b = posixpath.normpath(a), posixpath.normpath(b)
     if posixpath.isabs(a) != posixpath.isabs(b):
@@ -25,19 +29,9 @@ def _overlap(a: str, b: str) -> bool:
     return a == b or posixpath.commonpath([a, b]) in (a, b)
 
 
-def check_pair(profile: dict, others: list[dict]) -> tuple[list[str], list[str]]:
-    """(errors, warnings) about a pair as typed; others are the existing ones.
-    An error makes the pair unusable, a warning needs a deliberate yes."""
-    local, host, user, remote = (profile[k] for k in ("local", "host", "user", "remote"))
+def _check_server(profile: dict) -> list[str]:
+    host, user, remote = (profile[k] for k in ("host", "user", "remote"))
     errors: list[str] = []
-    if not local:
-        errors.append("Choose the local folder.")
-    elif not os.path.isabs(local):
-        errors.append("The local folder must be a full path, starting with /.")
-    elif os.path.exists(local) and not os.path.isdir(local):
-        errors.append(f"{local} is a file, not a folder.")
-    elif os.path.isdir(local) and not os.access(local, os.R_OK | os.X_OK):
-        errors.append(f"You are not allowed to read {local}.")
     if not host:
         errors.append("Enter the SSH host.")
     elif re.search(r"[\s@/]", host) or host.startswith("-"):
@@ -54,22 +48,71 @@ def check_pair(profile: dict, others: list[dict]) -> tuple[list[str], list[str]]
     elif remote.startswith("~") or "://" in remote:
         errors.append("The remote folder is a path on the server, such as /srv/data, or "
                       "Documents/data inside the user's home there.")
+    return errors
+
+
+def _check_cloud(profile: dict) -> list[str]:
+    remote = posixpath.normpath(profile["remote"])
+    errors: list[str] = []
+    if not profile["cloud"]:
+        errors.append("Sign in to the account first.")
+    if not profile["remote"] or remote in (".", "..") or remote.startswith("../"):
+        # the backups go beside it, and rclone refuses them inside
+        errors.append("Enter a folder in the cloud, such as Documents/Work. The whole "
+                      "account cannot be synced.")
+    elif overlap(remote, BACKUPS):
+        errors.append(f"“{BACKUPS}” is where UnisonMaster keeps replaced files. "
+                      "Pick another folder.")
+    if profile["local"] and overlap(profile["local"], str(config.CONFIG_DIR)):
+        errors.append(f"{profile['local']} contains UnisonMaster's own files "
+                      f"({config.CONFIG_DIR}). Pick a folder inside it.")
+    return errors
+
+
+def _place(profile: dict) -> tuple:
+    """Which server or account: folders of different ones never overlap."""
+    return ("cloud", profile["cloud"]) if "cloud" in profile else (
+        profile["host"], profile["port"])
+
+
+def check_pair(profile: dict, others: list[dict]) -> tuple[list[str], list[str]]:
+    """(errors, warnings) about a pair as typed; others are the existing ones.
+    An error makes the pair unusable, a warning needs a deliberate yes."""
+    local, remote = profile["local"], profile["remote"]
+    errors: list[str] = []
+    if not local:
+        errors.append("Choose the local folder.")
+    elif not os.path.isabs(local):
+        errors.append("The local folder must be a full path, starting with /.")
+    elif os.path.exists(local) and not os.path.isdir(local):
+        errors.append(f"{local} is a file, not a folder.")
+    elif os.path.isdir(local) and not os.access(local, os.R_OK | os.X_OK):
+        errors.append(f"You are not allowed to read {local}.")
+    if "cloud" in profile:
+        errors += _check_cloud(profile)
+        where = profile["cloud"]
+    else:
+        errors += _check_server(profile)
+        where = profile["host"]
     if errors:
         return errors, []
 
-    for path, where in ((local, "this computer"), (remote, host)):
+    sides = [(local, "this computer")]
+    if "cloud" not in profile:  # there, /etc is a folder like any other
+        sides.append((remote, where))
+    for path, whose in sides:
         path = posixpath.normpath(path)
         if path in _SYSTEM_DIRS or path.startswith(("/proc/", "/sys/", "/dev/")):
-            errors.append(f"{path} belongs to the system of {where}. Syncing it can make "
+            errors.append(f"{path} belongs to the system of {whose}. Syncing it can make "
                           "that computer unusable; pick a folder with your own files.")
-    if host in _THIS_HOST and profile["port"] == 22 and _overlap(local, remote):
+    if where in _THIS_HOST and profile.get("port") == 22 and overlap(local, remote):
         errors.append("Both sides are the same folder on this computer.")
 
     warnings: list[str] = []
     for other in others:
-        if (other["host"], other["port"]) != (host, profile["port"]):
+        if _place(other) != _place(profile):
             continue
-        if not _overlap(remote, other["remote"]):
+        if not overlap(remote, other["remote"]):
             continue
         name = other.get("name") or other["local"]
         if (posixpath.normpath(local) == posixpath.normpath(other["local"])
@@ -80,13 +123,13 @@ def check_pair(profile: dict, others: list[dict]) -> tuple[list[str], list[str]]
                 f"The remote folder overlaps with the one of “{name}”, so two syncs would "
                 "work on the same files at the same time.")
 
-    if _overlap(local, os.path.expanduser("~")) and not local.startswith(
+    if overlap(local, os.path.expanduser("~")) and not local.startswith(
             os.path.expanduser("~") + "/"):
         warnings.append(
             f"{local} contains your whole home folder: programs, caches, passwords and "
             "Unison's own files would be synced too. A folder inside it is safer.")
     if posixpath.normpath(remote) == ".":
-        warnings.append(f"This is the whole home folder of {user} on {host}.")
+        warnings.append(f"This is the whole home folder of {profile['user']} on {where}.")
     return errors, warnings
 
 

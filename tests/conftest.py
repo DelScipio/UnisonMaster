@@ -102,3 +102,33 @@ def wait_until(qapp):
             qapp.processEvents()
             time.sleep(0.01)
     return wait
+
+
+class CloudLab:
+    """A throwaway cloud pair: real rclone, with an account that is a folder."""
+
+    def __init__(self, tmp_path):
+        import unisonmaster.rclone_cmd as rc
+        self.a, self.cloud = tmp_path / "a", tmp_path / "cloud"
+        self.b = self.cloud / "My Stuff"
+        self.a.mkdir()
+        self.cloud.mkdir()
+        self.backups = self.cloud / rc.BACKUPS
+        rc.config_file().parent.mkdir(parents=True)
+        rc.config_file().write_text(
+            f"[Google Drive]\ntype = alias\nremote = {self.cloud}\ntoken = x\n")
+        self.profile = {
+            "name": "Lab", "local": str(self.a), "cloud": "Google Drive",
+            "remote": "My Stuff", "ignores": ["Name skip"],
+        }
+
+    tree = staticmethod(Lab.tree)
+
+
+@pytest.fixture
+def cloud_lab(tmp_path, monkeypatch):
+    import unisonmaster.rclone_cmd as rc
+    if not rc.find_rclone():
+        pytest.skip("rclone is not installed")
+    monkeypatch.setattr(rc, "alto_databases", lambda: [])
+    return CloudLab(tmp_path)

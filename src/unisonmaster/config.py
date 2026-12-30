@@ -42,6 +42,8 @@ _APP_ICON = (
 
 # a profile is usable only if it carries the roots ProfileRow dereferences
 REQUIRED_PROFILE_KEYS = ("local", "host", "user", "port", "remote")
+# a cloud pair has an account of ours instead of a server
+REQUIRED_CLOUD_KEYS = ("local", "cloud", "remote")
 
 _last_skipped = 0
 # entries load_profiles() could not use (bad edit, or written by another
@@ -146,19 +148,23 @@ def ensure_assets() -> None:
 def _usable_profile(entry) -> dict | None:
     """entry with its harmless quirks normalised, or None if a pair cannot be
     built from it."""
-    if not isinstance(entry, dict) or any(k not in entry for k in REQUIRED_PROFILE_KEYS):
+    if not isinstance(entry, dict):
+        return None
+    cloud = "cloud" in entry
+    required = REQUIRED_CLOUD_KEYS if cloud else REQUIRED_PROFILE_KEYS
+    if any(k not in entry for k in required):
         return None
     p = dict(entry)
-    if isinstance(p["port"], str) and p["port"].isdigit():
+    if isinstance(p.get("port"), str) and p["port"].isdigit():
         p["port"] = int(p["port"])
     for key in ("name", "password", "servercmd"):
         if key in p and p[key] is None:
             p[key] = ""
     if p.get("ignores") is None:
         p["ignores"] = []
-    texts = [p[k] for k in ("local", "host", "user", "remote")]
+    texts = [p[k] for k in required if k != "port"]
     ok = (all(isinstance(t, str) and t for t in texts)
-          and type(p["port"]) is int and 0 < p["port"] < 65536
+          and (cloud or type(p["port"]) is int and 0 < p["port"] < 65536)
           and all(isinstance(p.get(k, ""), str)
                   for k in ("name", "password", "servercmd", "direction"))
           and isinstance(p["ignores"], list)

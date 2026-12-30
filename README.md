@@ -1,6 +1,6 @@
 # UnisonMaster
 
-> A minimal, dark-themed desktop GUI for keeping local folders in sync with a remote server over SSH, powered by [Unison](https://github.com/bcpierce00/unison).
+> A minimal, dark-themed desktop GUI for keeping local folders in sync with a remote server over SSH, powered by [Unison](https://github.com/bcpierce00/unison), or with Google Drive and OneDrive, powered by [rclone](https://rclone.org).
 
 Built with Python and PySide6. Add folder pairs, sync them on demand, or keep them continuously in sync with a supervised daemon-style watch mode.
 
@@ -12,6 +12,7 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 ## Features
 
 - **Folder pairs** — local folder ⇄ `ssh://user@host:port/path`, managed as compact cards with a per-pair name, a state icon and colour stripe, and actions on the title line. Ignores, conflicts and edit are icon buttons; *Open local folder*, *Copy full command* and *Remove pair* live in the ⋯ menu.
+- **Google Drive and OneDrive** — pairs that sync with a cloud account instead of a server. See [Cloud pairs](#cloud-pairs).
 - **One-shot sync** — batch mode, no prompts; the button becomes *Stop* while it runs. Files changed on both sides are never overwritten: they are skipped and counted on the card until you pick a version in *Conflicts*.
 - **Direction** — each pair is two-way (default), *this computer → server*, or *server → this computer*. See [One-way pairs](#one-way-pairs).
 - **Deletion guard** — a file deleted on one side is not deleted on the other until you confirm it; the card shows how many are waiting, and you can restore them instead. If a whole side turns up empty the sync stops and asks.
@@ -43,6 +44,7 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 | [Unison](https://github.com/bcpierce00/unison) | local **and** remote | protocol-compatible versions on both sides |
 | `unison-fsmonitor` | local and remote | optional — enables instant watch; without it the app polls every 30 s |
 | `sshpass` | local | optional — only for password authentication |
+| [rclone](https://rclone.org) ≥ 1.66 | local | optional — only for cloud pairs; the copy that comes with [Alto](https://github.com/hwittenborn/alto) is used if there is no other |
 
 ```bash
 # Fedora
@@ -91,6 +93,24 @@ python3 -m venv .venv
 
 The source is never written to. A one-way copy never deletes, so it is not an exact mirror. Versions of UnisonMaster before this feature do not know it and would sync such a pair both ways.
 
+### Cloud pairs
+
+In *Add folder*, set *Sync with* to *Connect Google Drive…* or *Connect OneDrive…* and press *Sign in*; the browser opens, and the account is then there for other pairs too. The folder is a path inside the account, such as `Documents/Work`, and is created if it does not exist. The whole account cannot be synced.
+
+> **Google Drive:** rclone's shared client ID, used by default, is being retired by Google during 2026. If signing in or syncing fails, [create your own](https://rclone.org/drive/#making-your-own-client-id) and enter it in the form.
+
+What differs from a pair with a server:
+
+- **Conflicts** — both versions are kept in the folder, as `name.conflict1.ext` (this computer) and `name.conflict2.ext` (the cloud). Rename the one you want and delete the other.
+- **First sync** — of two different versions of a file, the newer wins. The same happens after changing the ignores, or if the record of the last sync is lost.
+- **Deletion guard** — while deletions wait for your answer nothing else in the pair syncs, and they are applied or undone all together. A side that is suddenly empty never empties the other.
+- **Backups** — everything a sync overwrites or deletes is moved to `UnisonMaster backups/` in the cloud account, or `~/.config/UnisonMaster/rclone/backups/` here. They are never cleaned up and count towards your storage.
+- **Watch** — checks both sides every 5 minutes.
+- **Not synced** — Google Docs, Sheets and Slides (they are not files), symbolic links and empty folders. Shared drives and SharePoint are not supported.
+- **Settings** — the SSH, parallel transfer and large-file options do not apply.
+
+A pair does not start while Alto is syncing the same folder; pause it there first. UnisonMaster does not use Alto's accounts.
+
 ### How the Unison command is built
 
 This is what actually runs. The log shows a one-line summary instead; use *Copy full command* in a card's ⋯ menu to get the real argv on your clipboard.
@@ -126,12 +146,13 @@ Everything lives in `~/.config/UnisonMaster/`:
 | `profiles.json` | folder pairs (local path, host, user, port, ignores, …) — chmod `600`, since it may contain passwords. Entries the app cannot use are kept, and a file that is damaged or was edited while the app ran is renamed to `profiles.json.kept-<date>` instead of overwritten |
 | `settings.json` | global transfer settings (compression, ciphers, parallel transfers, large-file resume) — created the first time you save the *Settings* dialog; until then built-in defaults apply |
 | `instance.lock`, `instance.sock` | single-instance lock and the socket that raises the running window |
+| `rclone/` | cloud pairs: `rclone.conf` with the accounts and their access tokens (chmod `600`), `state/` with the record of the last sync, `backups/` |
 | `check.svg` | generated stylesheet asset, not user configuration |
 | `gitignore/` | cached github/gitignore catalog and templates for the ignore packs (refreshed weekly, works offline once populated) |
 
 Outside that directory: Unison keeps its own replica state in `~/.unison/`, and the temporary SSH ControlMaster sockets go to `$XDG_RUNTIME_DIR/unisonmaster/` (or `~/.config/UnisonMaster/sockets/`, or `/tmp/unisonmaster-<uid>/`).
 
-> **Security note:** prefer SSH key authentication and leave the password field empty. Stored passwords are kept in plain text in the config file, readable only by your user.
+> **Security note:** prefer SSH key authentication and leave the password field empty. Stored passwords, and the access tokens of cloud accounts, are kept in plain text in the config files, readable only by your user.
 
 ## Development
 
@@ -149,6 +170,9 @@ src/unisonmaster/
 ├── config.py       # config paths, profile persistence, generated assets
 ├── style.py        # dark theme (QSS)
 ├── unison_cmd.py   # shared unison/ssh command builders (roots, flags, sshpass)
+├── rclone_cmd.py   # cloud accounts, rclone command lines, ignores and log lines
+├── cloud_engine.py # CloudEngine — the sync engine of cloud pairs
+├── cloud_signin.py # browser sign-in to a cloud account
 ├── pair_check.py   # form checks, code preset, Git detection, connection probe
 ├── dialogs.py      # ProfileDialog, IgnoresDialog, SettingsDialog
 ├── wizard.py       # IgnoreWizardDialog + IgnorePacksDialog (ignore builders)

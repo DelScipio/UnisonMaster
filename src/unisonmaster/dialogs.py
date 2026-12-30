@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QVBoxLayout,
 )
 
+from . import rclone_cmd
+from .cloud_signin import CloudSignIn
 from .config import DEFAULT_SETTINGS, load_settings
 from .pair_check import (
     CODE_PRESET, GIT_WORKTREES, bad_patterns, check_pair, find_git_repos, git_summary,
@@ -39,6 +41,22 @@ _DIRECTIONS = (
      "~/.unison/backup here. Deletes nothing, and changes nothing on the server."),
 )
 
+# the same three for a cloud account
+_CLOUD_HELP = {
+    "both":
+        "Changes on either side are copied to the other. A file changed on both sides is "
+        "kept twice, with “conflict” in the names. The first time, the newer of two "
+        "different versions wins. {deletions}",
+    "to_remote":
+        "Copies everything here to the cloud. Files changed there are OVERWRITTEN with the "
+        "version from here. Deletes nothing, and changes nothing here.",
+    "to_local":
+        "Copies everything in the cloud here. Files changed here are OVERWRITTEN with the "
+        "version from the cloud. Deletes nothing, and changes nothing in the cloud.",
+}
+_CLOUD_BACKUPS = (" Replaced and deleted files are kept in “" + rclone_cmd.BACKUPS + "” in the "
+                  "cloud and in ~/.config/UnisonMaster/rclone/backups here.")
+
 _LEVEL_MARKS = {"ok": ("✓", "#6fcf7f"), "warn": ("⚠", "#f0a24b"), "error": ("✕", "#ff6b6b")}
 
 TEST_TIMEOUT_MS = 30_000
@@ -64,6 +82,34 @@ class ProfileDialog(QDialog):
         local_row = QHBoxLayout()
         local_row.addWidget(self.local_edit)
         local_row.addWidget(browse_btn)
+
+        # (account name, type); the name is empty until it is signed in
+        self.where_combo = QComboBox()
+        self.where_combo.addItem("A server, over SSH", None)
+        for name, kind in rclone_cmd.accounts().items():
+            self.where_combo.addItem(name, (name, kind))
+        account = self._before.get("cloud")
+        if account and self.where_combo.findText(account) < 0:
+            self.where_combo.addItem(account, (account, "drive"))
+        for kind, (label, _options) in rclone_cmd.PROVIDERS.items():
+            self.where_combo.addItem(f"Connect {label}…", ("", kind))
+        self.where_combo.currentIndexChanged.connect(self._where_changed)
+        self.client_id_edit = QLineEdit()
+        self.client_id_edit.setPlaceholderText("Empty = the one rclone shares")
+        self.client_secret_edit = QLineEdit()
+        self.client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.client_help = QLabel(
+            "Google is retiring the shared ID during 2026. If signing in or syncing fails, "
+            '<a style="color:#7ab7ff;" '
+            'href="https://rclone.org/drive/#making-your-own-client-id">create your own</a> '
+            "(free) and enter it here.")
+        self.client_help.setObjectName("subtle")
+        self.client_help.setWordWrap(True)
+        self.client_help.setOpenExternalLinks(True)
+        self.signin_btn = QPushButton("Sign in")
+        self.signin_btn.setAutoDefault(False)
+        self.signin_btn.clicked.connect(self._toggle_signin)
+        self._signin: CloudSignIn | None = None
 
         self.host_edit = QLineEdit()
         self.host_edit.setPlaceholderText("server.example.com")
@@ -96,8 +142,14 @@ class ProfileDialog(QDialog):
         self.preset_box.setVisible(not profile)
 
         form = QFormLayout()
+        self._form = form
         form.addRow("Name:", self.name_edit)
         form.addRow("Local folder:", local_row)
+        form.addRow("Sync with:", self.where_combo)
+        form.addRow("Client ID:", self.client_id_edit)
+        form.addRow("Client secret:", self.client_secret_edit)
+        form.addRow("", self.client_help)
+        form.addRow("", self.signin_btn)
         form.addRow("SSH host:", self.host_edit)
         form.addRow("Port:", self.port_spin)
         form.addRow("User:", self.user_edit)
@@ -147,14 +199,89 @@ class ProfileDialog(QDialog):
             # -1 (nothing selected) for a direction this version does not know
             self.direction_combo.setCurrentIndex(
                 self.direction_combo.findData(direction(profile)))
+        if account:
+            self.where_combo.setCurrentIndex(self.where_combo.findText(account))
+        self._where_changed()
+
+    # ---------- cloud accounts ----------
+
+    def _account(self) -> tuple[str, str] | None:
+        """(name, type) of the cloud account chosen; None for a server."""
+        return self.where_combo.currentData()
+
+    def _where_changed(self):
+        account = self._account()
+        for widget in (self.host_edit, self.port_spin, self.user_edit, self.pass_edit,
+                       self.servercmd_edit):
+            self._form.setRowVisible(widget, not account)
+        for widget in (self.client_id_edit, self.client_secret_edit, self.client_help):
+            self._form.setRowVisible(widget, bool(account) and account[1] == "drive")
+        self._form.setRowVisible(self.signin_btn, bool(account))
+        self.signin_btn.setText("Sign in again" if account and account[0] else "Sign in")
+        self.remote_edit.setPlaceholderText(
+            "Folder in the cloud, such as Documents/Work" if account
+            else "/full/path, or a folder inside the user's home")
+        self.test_btn.setToolTip(
+            "Open the account and look for the folder. Changes nothing." if account
+            else "Log in and check Unison and the folder on the server. Changes nothing.")
+        for i, (_key, label, _help) in enumerate(_DIRECTIONS):
+            self.direction_combo.setItemText(
+                i, label.replace("server", "cloud") if account else label)
         self._explain_direction()
+
+    def _toggle_signin(self):
+        if self._signin:
+            self._stop_signin()
+            self._show_test([("warn", "The sign-in was cancelled.")])
+            return
+        if not rclone_cmd.find_rclone():
+            self._show_test([("error", "Cloud pairs need the 'rclone' program. Install the "
+                                       "'rclone' package and try again.")])
+            return
+        client_id = self.client_id_edit.text().strip()
+        secret = self.client_secret_edit.text().strip()
+        if bool(client_id) != bool(secret):
+            self._show_test([("error", "Enter both the client ID and its secret, or neither.")])
+            return
+        name, kind = self._account()
+        name = name or rclone_cmd.new_account_name(kind)
+        try:
+            rclone_cmd.save_account(name, kind, client_id, secret)
+        except OSError as exc:
+            self._show_test([("error", f"Could not save the account: {exc}")])
+            return
+        self._signin = CloudSignIn(self, name)
+        self._signin.link.connect(lambda link: self._show_test([(
+            "ok", f"Finish signing in in your browser. If it did not open, go to {link}")]))
+        self._signin.finished.connect(lambda error: self._signin_done(name, kind, error))
+        self.where_combo.setEnabled(False)
+        self.signin_btn.setText("Cancel")
+        self._signin.start()
+
+    def _stop_signin(self):
+        self._signin.cancel()  # and stays with the dialog, which owns it
+        self._signin = None
+        self.where_combo.setEnabled(True)
+        self._where_changed()
+
+    def _signin_done(self, name: str, kind: str, error: str):
+        self._stop_signin()
+        if error:
+            self._show_test([("error", f"Could not sign in: {error}")])
+            return
+        if self.where_combo.findText(name) < 0:
+            self.where_combo.insertItem(1, name, (name, kind))
+        self.where_combo.setCurrentIndex(self.where_combo.findText(name))
+        self._show_test([("ok", f"Signed in to {name}.")])
 
     def _explain_direction(self):
         i = self.direction_combo.currentIndex()
         if i < 0:
             self.direction_help.setText("Pick how this pair should sync.")
             return
-        self.direction_help.setText(_DIRECTIONS[i][2].format(deletions=(
+        text = (_CLOUD_HELP[_DIRECTIONS[i][0]] + _CLOUD_BACKUPS if self._account()
+                else _DIRECTIONS[i][2])
+        self.direction_help.setText(text.format(deletions=(
             "Deletions are held back until you confirm them."
             if load_settings()["deletion_guard"] else
             "Files deleted on one side are DELETED on the other without asking "
@@ -207,24 +334,34 @@ class ProfileDialog(QDialog):
     def profile(self) -> dict:
         local = os.path.expanduser(self.local_edit.text().strip())
         remote = self.remote_edit.text().strip()
+        account = self._account()
+        if account:
+            where = {"cloud": account[0], "remote": remote.strip("/")}
+        else:
+            where = self._server(remote)
+        return {
+            "name": self.name_edit.text().strip() or os.path.basename(local.rstrip("/")),
+            "local": local,
+            **where,
+            "direction": self.direction_combo.currentData() or direction(self._before),
+            "autostart": self.autostart_box.isChecked(),
+            "ignores": list(CODE_PRESET) if self.preset_box.isChecked()
+            and not self._before else [],
+        }
+
+    def _server(self, remote: str) -> dict:
         # unison takes ~ literally; paths without a leading / start at home
         if remote in ("~", "~/"):
             remote = "."
         elif remote.startswith("~/"):
             remote = remote[2:].lstrip("/")
         return {
-            "name": self.name_edit.text().strip() or os.path.basename(local.rstrip("/")),
-            "local": local,
             "host": self.host_edit.text().strip(),
             "port": self.port_spin.value(),
             "user": self.user_edit.text().strip(),
             "password": self.pass_edit.text(),
             "remote": remote,
             "servercmd": self.servercmd_edit.text().strip(),
-            "direction": self.direction_combo.currentData() or direction(self._before),
-            "autostart": self.autostart_box.isChecked(),
-            "ignores": list(CODE_PRESET) if self.preset_box.isChecked()
-            and not self._before else [],
         }
 
     # ---------- connection test ----------
@@ -232,15 +369,25 @@ class ProfileDialog(QDialog):
     def _test_connection(self):
         profile = self.profile()
         errors, _warnings = check_pair(profile, [])
-        if not errors and profile["password"] and not shutil.which("sshpass"):
+        if not errors and profile.get("password") and not shutil.which("sshpass"):
             errors = ["A password needs the 'sshpass' program on this computer. "
                       "Install it, or use an SSH key."]
+        if not errors and "cloud" in profile and not rclone_cmd.find_rclone():
+            errors = [rclone_cmd.preflight(profile)]
         if errors:
             self._show_test([("error", e) for e in errors])
             return
-        env, _extra, self._test_wrapper = process_env_and_sshcmd(profile)
         proc = QProcess(self)
-        proc.setProcessEnvironment(env)
+        if "cloud" in profile:
+            program, args = rclone_cmd.find_rclone(), rclone_cmd.test_args(profile)
+        else:
+            env, _extra, program = process_env_and_sshcmd(profile)
+            self._test_wrapper = program
+            proc.setProcessEnvironment(env)
+            # ControlPath=none: an already open connection would hide a wrong login
+            args = ["-p", str(profile["port"]), "-o", "ControlPath=none",
+                    *ssh_base_options(load_settings()),
+                    f"{profile['user']}@{profile['host']}", probe_command(profile)]
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.setStandardInputFile(QProcess.nullDevice())
         proc.finished.connect(lambda *_: self._test_finished(profile))
@@ -251,20 +398,19 @@ class ProfileDialog(QDialog):
         self.test_btn.setEnabled(False)
         self.test_btn.setText("Testing…")
         QTimer.singleShot(TEST_TIMEOUT_MS, proc, proc.kill)
-        # ControlPath=none: an already open connection would hide a wrong login
-        proc.start(self._test_wrapper, [
-            "-p", str(profile["port"]), "-o", "ControlPath=none",
-            *ssh_base_options(load_settings()),
-            f"{profile['user']}@{profile['host']}", probe_command(profile)])
+        proc.start(program, args)
 
     def _test_finished(self, profile: dict):
         cleanup_wrapper(self._test_wrapper)
         proc, self._test_proc = self._test_proc, None
         out = bytes(proc.readAllStandardOutput()).decode(errors="replace")
+        code = proc.exitCode()
         proc.deleteLater()
         self.test_btn.setEnabled(True)
         self.test_btn.setText("Test connection")
-        self._show_test(read_probe(out, profile, local_unison_version(), has_fsmonitor()))
+        self._show_test(
+            rclone_cmd.read_test(code, out, profile) if "cloud" in profile
+            else read_probe(out, profile, local_unison_version(), has_fsmonitor()))
 
     def _show_test(self, results: list[tuple[str, str]]):
         self.test_label.setText("<br>".join(
@@ -274,6 +420,8 @@ class ProfileDialog(QDialog):
         fit_height(self)
 
     def done(self, result: int):
+        if self._signin:
+            self._stop_signin()
         if self._test_proc:
             self._test_proc.blockSignals(True)
             self._test_proc.kill()

@@ -91,7 +91,7 @@ class MainWindow(QMainWindow):
         scroll.setWidget(rows_container)
 
         self.no_unison_label = QLabel(
-            "⚠ Unison is not installed on this computer, so nothing can sync. Install "
+            "⚠ Unison is not installed on this computer, so no server can sync. Install "
             "the “unison” package (or put the program in ~/.local/bin).")
         self.no_unison_label.setObjectName("banner")
         self.no_unison_label.setWordWrap(True)
@@ -171,7 +171,7 @@ class MainWindow(QMainWindow):
         title.setStyleSheet("font-size: 18px; font-weight: bold;")
         blurb = QLabel(
             "UnisonMaster keeps local folders in sync with a remote server "
-            "over SSH, powered by Unison."
+            "over SSH, or with Google Drive and OneDrive."
         )
         blurb.setObjectName("subtle")
         blurb.setWordWrap(True)
@@ -347,7 +347,8 @@ class MainWindow(QMainWindow):
                 row.start_watch()
 
     def _check_unison(self):
-        self.no_unison_label.setVisible(shutil.which("unison") is None)
+        only_cloud = bool(self.profiles) and all("cloud" in p for p in self.profiles)
+        self.no_unison_label.setVisible(not only_cloud and shutil.which("unison") is None)
 
     def changeEvent(self, event):
         super().changeEvent(event)

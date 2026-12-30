@@ -25,9 +25,16 @@ BACKUP_PREFIX = ".unison.bak."
 _FAST_CIPHERS = "^aes128-gcm@openssh.com,aes256-gcm@openssh.com"
 
 
+def peer(profile: dict) -> str:
+    """The name of the other side: the server, or the cloud account."""
+    return profile.get("cloud") or profile["host"]
+
+
 def roots(profile: dict) -> list[str]:
-    """The two unison roots: local path and ssh:// remote."""
+    """The two sides: local path and ssh:// remote, or rclone's account:path."""
     p = profile
+    if "cloud" in p:
+        return [p["local"], f"{p['cloud']}:{p['remote']}"]
     return [
         p["local"],
         f"ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}",

@@ -53,7 +53,7 @@ from .log_model import (
 )
 from .status_text import transfer_activity
 from .unison_cmd import (
-    build_argv, cleanup_wrapper, direction, preflight, prepare_unison_process,
+    build_argv, cleanup_wrapper, direction, peer, preflight, prepare_unison_process,
 )
 
 # unison removes its partial copies when asked to stop; killing it leaves
@@ -66,6 +66,9 @@ _MAX_SKIP_LINES = 20
 
 class SyncEngine(QObject):
     """Supervises one folder pair's unison process for its ProfileRow view."""
+
+    program = "unison"
+    poll_secs = POLL_INTERVAL_SEC  # between rounds when nothing announces changes
 
     def __init__(self, view, main, profile: dict):
         super().__init__()
@@ -134,7 +137,26 @@ class SyncEngine(QObject):
 
     def _start_process(self, proc: QProcess, args: list[str]):
         """Isolated so tests can drive _start_unison without spawning unison."""
-        proc.start("unison", args)
+        proc.start(self.program, args)
+
+    def _prepare(self, watch: bool) -> tuple[str | None, QProcess | None, list[str]]:
+        """(why it cannot start, or None; the process; its arguments)"""
+        problem = preflight(self.profile)
+        if problem:
+            return problem, None, []
+        args = build_argv(self.profile, watch=watch, poll_fallback=self._poll_fallback)
+        proc, self._askpass_file, extra = prepare_unison_process(self, self.profile)
+        return None, proc, args + extra
+
+    def _announce(self, watch: bool):
+        # retries while the server is off stay silent, on the card and in the log
+        if not self._offline:
+            self.view._set_status("connect")
+            self.main.log_event(self.view.display_name(), "info", command_summary(
+                self.profile,
+                watch=watch,
+                guard=load_settings()["deletion_guard"],
+            ))
 
     def _start_unison(self, watch: bool):
         if self._closed:
@@ -147,14 +169,8 @@ class SyncEngine(QObject):
                 else "This pair is busy; try again when it is done.")
             return
         try:
-            problem = preflight(self.profile)
-            if not problem:
-                args = build_argv(
-                    self.profile, watch=watch, poll_fallback=self._poll_fallback)
-                proc, self._askpass_file, extra = prepare_unison_process(
-                    self, self.profile)
-                args = args + extra
-        except OSError as exc:  # no room or permission for the ssh helper files
+            problem, proc, args = self._prepare(watch)
+        except OSError as exc:  # no room or permission for the helper files
             problem = str(exc)
         if problem:
             self._fail(problem)
@@ -187,14 +203,7 @@ class SyncEngine(QObject):
         self.process = proc
         self.view.set_sync_enabled(False)
         self._retry_timer.stop()  # this start supersedes any pending retry
-        # retries while the server is off stay silent, on the card and in the log
-        if not self._offline:
-            self.view._set_status("connect")
-            self.main.log_event(self.view.display_name(), "info", command_summary(
-                self.profile,
-                watch=watch,
-                guard=load_settings()["deletion_guard"],
-            ))
+        self._announce(watch)
         self._start_process(proc, args)
 
     def _on_output(self, proc: QProcess):
@@ -470,9 +479,9 @@ class SyncEngine(QObject):
             self.view._set_activity("Stopping…")
             self.process.terminate()
             self._kill_timer.start(STOP_GRACE_MS)
-        elif self.view.current_state() in ("retry", "offline"):
-            # cancelled during the retry wait: nothing left to finish and
-            # flip the status back, or the card would show "retry" forever
+        elif self.view.current_state() in ("retry", "offline", "watching"):
+            # cancelled while waiting for the next try or round: nothing left to
+            # finish and flip the status back, or the card would show it forever
             self._offline = False
             self.view._set_status("idle")
 
@@ -506,9 +515,17 @@ class SyncEngine(QObject):
         if error == QProcess.ProcessError.FailedToStart:
             self.main.log_event(
                 self.view.display_name(), "error",
-                f"✕ Could not run unison: {self.process.errorString()}")
+                f"✕ Could not run {self.program}: {self.process.errorString()}")
             self._cleanup("error")
             self.view.set_watch_on(False)
+
+    def _ended_on_request(self):
+        self._held_log = []
+        self._cleanup("idle")
+        if self._stopping:
+            self.view.set_watch_on(False)
+        elif self.view.is_watch_on():  # switched on again meanwhile
+            self._start_unison(watch=True)
 
     def _on_finished(self, code: int, _status):
         if self._line_buf:
@@ -532,12 +549,7 @@ class SyncEngine(QObject):
         self._only_skips = False
 
         if self._asked_to_stop:  # the exit code says nothing then
-            self._held_log = []
-            self._cleanup("idle")
-            if self._stopping:
-                self.view.set_watch_on(False)
-            elif self.view.is_watch_on():  # switched on again meanwhile
-                self._start_unison(watch=True)
+            self._ended_on_request()
             return
         if ok:
             self._flush_held_log()
@@ -620,7 +632,7 @@ class SyncEngine(QObject):
         if not self._offline:
             self.main.log_event(
                 self.view.display_name(), "warn",
-                f"{self.profile['host']} is offline or out of reach ({why}). "
+                f"{peer(self.profile)} is offline or out of reach ({why}). "
                 + ("Trying again quietly until it answers." if watching
                    else "Nothing was synced; try again when it is on."))
         self._offline = watching

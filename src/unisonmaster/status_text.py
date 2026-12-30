@@ -37,7 +37,10 @@ def state_label(
     if state == "running":
         return f"Syncing {pct}%" if pct is not None else "Syncing…"
     if state == "watching":
-        return f"Watching (polling every {poll_secs} s)" if poll else "Watching (instant)"
+        if not poll:
+            return "Watching (instant)"
+        every = f"{poll_secs} s" if poll_secs < 60 else f"{poll_secs // 60} min"
+        return f"Watching (polling every {every})"
     if state == "retry":
         return f"Reconnecting in {retry_secs} s" if retry_secs else "Reconnecting…"
     if state == "offline":  # normal, not a failure: the other computer is off

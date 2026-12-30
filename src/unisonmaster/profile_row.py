@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QVBoxLayout,
 )
 
+from . import rclone_cmd
+from .cloud_engine import CloudEngine
 from .conflicts import ConflictsDialog
 from .deletion_guard import DeletionsDialog, offer_wipe_recovery
 from .dialogs import IgnoresDialog, ProfileDialog
@@ -24,7 +26,7 @@ from .log_model import DIRECTION_ARROWS, short_path
 from .pair_check import GIT_WORKTREES, find_git_repos, git_summary
 from .status_text import state_label
 from .sync_engine import SyncEngine
-from .unison_cmd import DIRECTIONS, build_argv, direction, preflight, roots
+from .unison_cmd import DIRECTIONS, build_argv, direction, peer, preflight, roots
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -74,7 +76,7 @@ class ProfileRow(QFrame):
         super().__init__()
         self.main = main
         self.profile = profile
-        self.engine = SyncEngine(self, main, profile)
+        self.engine = self._new_engine()
         self._deletions_dlg: DeletionsDialog | None = None
         self._git_checked = False
         self.setObjectName("card")
@@ -180,6 +182,10 @@ class ProfileRow(QFrame):
 
         self._set_status("idle")
 
+    def _new_engine(self) -> SyncEngine:
+        kind = CloudEngine if "cloud" in self.profile else SyncEngine
+        return kind(self, self.main, self.profile)
+
     @staticmethod
     def _icon_button(name: str, tip: str) -> QPushButton:
         btn = QPushButton(icon(name), "")
@@ -218,13 +224,20 @@ class ProfileRow(QFrame):
         command has no password handling either), and in watch mode the
         real run also appends -repeat watch|<secs>, which this one-shot
         command does not."""
-        if direction(self.profile) not in DIRECTIONS:
-            self.main.log(f"✕ {preflight(self.profile)}", level="error")
+        cloud = "cloud" in self.profile
+        problem = (rclone_cmd.preflight(self.profile) if cloud
+                   else direction(self.profile) not in DIRECTIONS and preflight(self.profile))
+        if problem:
+            self.main.log(f"✕ {problem}", level="error")
             return
-        argv = build_argv(self.profile, watch=False, poll_fallback=False)
-        QApplication.clipboard().setText(shlex.join(["unison"] + argv))
-        self.main.log(f"Full unison command for {self.display_name()} copied "
-                      "to the clipboard.")
+        if cloud:
+            step = "check" if direction(self.profile) == "both" else "copy"
+            argv = [rclone_cmd.find_rclone(), *rclone_cmd.prepare(self.profile, step)]
+        else:
+            argv = ["unison", *build_argv(self.profile, watch=False, poll_fallback=False)]
+        QApplication.clipboard().setText(shlex.join(argv))
+        self.main.log(f"Full {'rclone' if cloud else 'unison'} command for "
+                      f"{self.display_name()} copied to the clipboard.")
 
     # ---------- process handle (read-only view onto the engine) ----------
 
@@ -241,15 +254,20 @@ class ProfileRow(QFrame):
         self.local_label.setToolTip(self.display_name())
         # in a narrow window the state gives way first: its icon still shows
         self.local_label.setMinimumWidth(min(self.local_label.sizeHint().width(), 110))
-        port = f":{p['port']}" if p["port"] != 22 else ""
+        port = f":{p['port']}" if p.get("port", 22) != 22 else ""
         arrow = DIRECTION_ARROWS.get(direction(p), "?")
         self.remote_label.setText(
-            f"{short_path(p['local'])}  {arrow}  {p['host']}{port} {p['remote']}"
+            f"{short_path(p['local'])}  {arrow}  {peer(p)}{port}{':' if 'cloud' in p else ''} {p['remote']}"
         )
         self.remote_label.setToolTip(
-            f"{p['local']}\n{arrow} ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}"
+            f"{p['local']}\n{arrow} {roots(p)[1]}"
         )
         two_way = direction(p) == "both"
+        if two_way and "cloud" in p:
+            self.conflicts_btn.setEnabled(False)
+            self.conflicts_btn.setToolTip(
+                "Cloud pairs keep both versions of a conflict, side by side in the folder")
+            return
         self.conflicts_btn.setEnabled(two_way)
         self.conflicts_btn.setToolTip(
             "Inspect files changed on both sides and pick a direction" if two_way
@@ -261,7 +279,7 @@ class ProfileRow(QFrame):
         tips = {"idle": "Idle", "connect": "Connecting…", "running": "Syncing…",
                 "watching": "Watching for changes",
                 "retry": "Connection lost — retrying",
-                "offline": f"{self.profile['host']} is off or out of reach",
+                "offline": f"{peer(self.profile)} is off or out of reach",
                 "error": "Last attempt failed"}
         self._state = state
         color = STATE_COLORS[state]
@@ -275,7 +293,8 @@ class ProfileRow(QFrame):
         text = state_label(
             self._state,
             pct=self.engine._pct,
-            poll=self.engine._poll_fallback,
+            poll=self.engine._poll_fallback or "cloud" in self.profile,
+            poll_secs=self.engine.poll_secs,
             retry_secs=self.engine._retry_secs,
             last_sync=self.profile.get("last_sync"),
         )
@@ -341,7 +360,54 @@ class ProfileRow(QFrame):
         self._offer_hostkey_fix()
 
     def request_wipe_recovery(self, resume_watch: bool):
-        offer_wipe_recovery(self, resume_watch)
+        if "cloud" not in self.profile:
+            offer_wipe_recovery(self, resume_watch)
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("One side is empty")
+        box.setText(f"One side of “{self.display_name()}” has no files left.")
+        box.setInformativeText(
+            "Nothing was synced. If the files are gone by mistake, copy them back from the "
+            "side that still has them. If you did delete them all, delete them on the other "
+            "side by hand: UnisonMaster never empties a folder for you.")
+        copy_btn = box.addButton("Copy the files back", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is copy_btn:
+            self.engine.settle("resync")
+            self.start_watch() if resume_watch else self.run_sync()
+
+    def _settle_cloud_deletions(self):
+        """The guard of a cloud pair: apply all the held deletions, or none."""
+        held = sorted(self.engine._pending_deletions)
+        here = sum(side == "local" for _rel, side in held)
+        name = self.profile["cloud"]
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Confirm deletions")
+        box.setText(f"“{self.display_name()}” has {len(held)} "
+                    f"deletion{'s' if len(held) != 1 else ''} to confirm.")
+        box.setInformativeText(
+            f"Deleted on this computer: {here}. Deleted in {name}: {len(held) - here}.\n\n"
+            "Deleting them on the other side too moves those copies to the backups. "
+            "Bringing them back copies them again to the side that lost them. "
+            "Nothing in this pair syncs until you decide.")
+        box.setDetailedText("\n".join(
+            f"{rel}   (deleted {'on this computer' if side == 'local' else 'in ' + name})"
+            for rel, side in held))
+        apply_btn = box.addButton("Delete on both sides", QMessageBox.ButtonRole.DestructiveRole)
+        back_btn = box.addButton("Bring them back", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton("Decide later", QMessageBox.ButtonRole.RejectRole))
+        watching = self.watch_btn.isChecked()
+        with self._paused():
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked in (apply_btn, back_btn):
+                self.engine.settle("apply" if clicked is apply_btn else "resync")
+        # a watch was just started again by _paused, with the answer
+        if clicked in (apply_btn, back_btn) and not watching:
+            self.run_sync()
 
     # ---------- actions ----------
 
@@ -382,6 +448,8 @@ class ProfileRow(QFrame):
             if self._deletions_dlg:
                 self._deletions_dlg.close()
             self.engine.forget_pending()
+            if ("cloud" in old) != ("cloud" in new):
+                self.engine = self._new_engine()
             if roots(old) != roots(new):
                 self.profile.pop("last_sync", None)
             self.main.persist()
@@ -408,6 +476,17 @@ class ProfileRow(QFrame):
             self._apply_changes({**self.profile, "ignores": dlg.ignores()})
 
     def manage_conflicts(self):
+        if "cloud" in self.profile:
+            QMessageBox.information(
+                self, "Both versions were kept",
+                "These files changed on both sides. Both versions are now in the folder, "
+                "with “conflict” and a number in their names: the lower number is the "
+                f"version from this computer, the higher one from {self.profile['cloud']}. "
+                "Rename the one you want and delete the other.\n\n  "
+                + "\n  ".join(sorted(self.engine.conflicts)[:20]))
+            self.engine.conflicts.clear()
+            self.on_pending_changed()
+            return
         if self._blocked():
             return
         with self._paused():
@@ -419,9 +498,12 @@ class ProfileRow(QFrame):
         dlg = ProfileDialog(self, self.profile)
         dlg.others = [p for p in self.main.profiles if p is not self.profile]
         if dlg.exec():
-            # over the current one: the dialog does not know every key
+            # over the current one: the dialog does not know every key. Those of
+            # the other kind of pair must not stay behind.
+            kept = {k: v for k, v in self.profile.items() if k not in (
+                "cloud", "host", "port", "user", "password", "servercmd")}
             self._apply_changes({
-                **self.profile, **dlg.profile(),
+                **kept, **dlg.profile(),
                 "ignores": self.profile.get("ignores", []),
             })
 
@@ -433,7 +515,7 @@ class ProfileRow(QFrame):
         answer = QMessageBox.question(
             self, "Remove pair",
             f"Remove this pair from the list?\n\n{p['local']}\n⇄ "
-            f"ssh://{p['user']}@{p['host']}:{p['port']}/{p['remote']}\n\n"
+            f"{roots(p)[1]}\n\n"
             f"No files are deleted, only the configuration.{extra}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
@@ -504,6 +586,9 @@ class ProfileRow(QFrame):
 
     def _open_deletions_dialog(self):
         if not self.engine._pending_deletions:
+            return
+        if "cloud" in self.profile:
+            self._settle_cloud_deletions()
             return
         if self._deletions_dlg is not None:
             self._deletions_dlg.add_deletions(dict(self.engine._pending_deletions))
