@@ -20,7 +20,7 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
   - starts by itself when the app opens, if the pair says so (*Edit ▸ Start watching when UnisonMaster opens*, off by default);
   - a server that is off or out of reach is shown as *Offline*, logged once, and retried quietly until it answers;
   - auto-restarts with exponential backoff (5 s → 60 s) if the connection drops; problems only you can fix (login, missing Unison, wrong folder, bad ignore pattern) stop it with an explanation;
-  - automatically falls back to 30-second polling when `unison-fsmonitor` is not available on either side.
+  - automatically falls back to 30-second polling when `unison-fsmonitor` is not available on either side, or the system has no inotify watchers left (raise `fs.inotify.max_user_instances` to get instant watching back).
 - **Fast SSH** — all connections share one authenticated SSH master per host (`ControlMaster`/`ControlPersist`), so repeated syncs, watch restarts, and conflict scans skip the handshake (and the password with `sshpass`); keepalives (`ServerAliveInterval`) detect dead connections in ~30 s instead of hanging.
 - **Settings** — deletion guard, *Keep syncing when the window is closed* (tray icon, or a minimised window where there is no tray; off by default), SSH compression for slow links, and number of parallel transfers up front; fast AES-GCM ciphers (with automatic fallback) and rsync-based resume for interrupted large files behind *Advanced*, which opens itself whenever something inside it is off its default.
 - **One window** — starting the app again brings the running one to the front, so two copies never work on the same folders.

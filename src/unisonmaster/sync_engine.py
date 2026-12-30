@@ -337,12 +337,15 @@ class SyncEngine(QObject):
 
         Until the server answers, and for lines about a lost connection,
         nothing is logged yet: only the exit tells whether they were a real
-        problem or just the other computer being off (see _on_finished)."""
+        problem or just the other computer being off (see _on_finished). The
+        same goes for a watcher that cannot start, since polling replaces it."""
         result = classify(line, elapsed=time.monotonic() - self._round_start_time)
         if result is None:
             return
         if self.process and (not self._connected or offline_reason(line)
-                             or "Lost connection with the server" in line):
+                             or "Lost connection with the server" in line
+                             or "Filesystem watcher error" in line
+                             or "The watcher can be disabled" in line):
             self._held_log.append(result)
             return
         self.main.log_event(self.view.display_name(), *result)
@@ -586,16 +589,21 @@ class SyncEngine(QObject):
             self._server_offline(unreachable)
             return
 
-        if (was_watch and "No file monitoring helper program found" in tail
-                and not self._poll_fallback):
+        # e.g. "unable to start inotify: system limit reached": other programs
+        # may hold every watcher the system allows
+        no_watcher = "Filesystem watcher error" in tail
+        if (was_watch and not self._poll_fallback
+                and (no_watcher or "No file monitoring helper program found" in tail)):
             self._poll_fallback = True
             self._held_log = []
-            where = (self.profile["host"] if "Server: No file monitoring" in tail
+            where = (self.profile["host"]
+                     if re.search(r"Server: (?:No file monitoring|Filesystem watcher)", tail)
                      else "this computer")
+            why = (f"The system cannot watch more files on {where} (its inotify limit is "
+                   "used up)" if no_watcher else f"'unison-fsmonitor' is missing on {where}")
             self.main.log_event(
                 self.view.display_name(), "warn",
-                f"⚠ 'unison-fsmonitor' is missing on {where} — falling back to "
-                f"polling every {POLL_INTERVAL_SEC} s",
+                f"⚠ {why} — falling back to polling every {POLL_INTERVAL_SEC} s",
             )
             self._cleanup("idle")
             if self.view.is_watch_on():

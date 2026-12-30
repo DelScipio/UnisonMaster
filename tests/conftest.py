@@ -66,6 +66,10 @@ class Lab:
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
         monkeypatch.setenv("FAKE_REMOTE_HOME", str(self.remote_home))
         monkeypatch.setenv("FAKE_SSH_FAIL", str(self.fail_file))
+        # on a computer without free inotify watchers a watch polls instead,
+        # and has to notice changes within wait_until's patience
+        import unisonmaster.unison_cmd as uc
+        monkeypatch.setattr(uc, "POLL_INTERVAL_SEC", 1)
         self.ssh = str(ssh)
         self.profile = {
             "name": "Lab", "local": str(self.a), "user": "dev", "host": "example",

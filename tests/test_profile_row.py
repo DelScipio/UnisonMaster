@@ -214,6 +214,32 @@ def test_fsmonitor_fallback_restarts_immediately_in_poll_mode(row):
     assert not row.engine._retry_timer.isActive()
 
 
+@pytest.mark.parametrize("prefix, where", [
+    ("Error: ", "this computer"), ("Error: Server: ", "example")])
+def test_watch_polls_when_the_system_cannot_watch_more_files(row, prefix, where):
+    starts = []
+    row.engine._start_unison = lambda watch: starts.append(watch)
+    row.watch_btn.setChecked(True)
+    row.engine._last_watch = True
+    row.engine._output_tail = (
+        prefix + "Filesystem watcher error: unable to start inotify: system limit reached "
+        '(you can do a web search for "inotify max_user_instances" to understand)')
+    row.engine.process = QProcess(row)
+    row.engine._on_finished(3, None)
+    assert row.engine._poll_fallback is True and starts == [True]
+    events = [(level, m) for _p, level, m in row.main.events]
+    assert [level for level, _m in events] == ["warn"]
+    assert where in events[0][1] and "inotify" in events[0][1]
+
+
+def test_a_missing_watcher_leaves_no_red_line(row):
+    row.engine.process = QProcess(row)
+    row.engine._connected = True
+    row.engine._handle_line("Error: Filesystem watcher error: unable to start inotify: x")
+    row.engine._handle_line("The watcher can be disabled by setting preference 'watch' to false")
+    assert row.main.events == [] and len(row.engine._held_log) == 2
+
+
 def test_fsmonitor_fallback_triggers_only_once(row):
     starts = []
     row.engine._start_unison = lambda watch: starts.append(watch)
