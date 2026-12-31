@@ -260,7 +260,7 @@ class MainWindow(QMainWindow):
 
     def stop_all(self):
         for row in self.rows:
-            row.stop_watch()
+            row.stop_everything()
 
     def persist(self):
         self._save(save_profiles, self.profiles)

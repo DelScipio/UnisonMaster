@@ -143,6 +143,7 @@ def state_dir(profile: dict) -> Path:
 def needs_resync(profile: dict) -> bool:
     """No usable record of an earlier sync: rclone has to compare everything.
     It refuses to go on from the record of an empty folder."""
+    _filters_file(profile)  # changed ignores void the record
     listings = list(state_dir(profile).glob("*.path1.lst"))
     return not any(line.strip() and not line.startswith("#")
                    for path in listings
@@ -164,7 +165,7 @@ def _filters_file(profile: dict) -> Path:
     return path
 
 
-def prepare(profile: dict, step: str) -> list[str]:
+def prepare(profile: dict, step: str, lost: str = "", rels: list[str] = ()) -> list[str]:
     """The argv of one step, after writing the files it refers to:
 
     mkdir    create the cloud folder; bisync fails without it
@@ -172,6 +173,7 @@ def prepare(profile: dict, step: str) -> list[str]:
     check    say what a sync would do
     sync     two-way sync; gives up if most files of a side were deleted
     apply    the same, once the user has agreed to the deletions
+    back     bring rels back to the side ("local" or "remote") that lost them
     copy     one-way copy
     """
     local, cloud = roots(profile)
@@ -179,6 +181,14 @@ def prepare(profile: dict, step: str) -> list[str]:
               "--stats", "1s", "--retries", "1"]
     if step == "mkdir":
         return ["mkdir", cloud, *common]
+    if step == "back":
+        listed = state_dir(profile) / "back.txt"
+        listed.parent.mkdir(parents=True, exist_ok=True)
+        config._atomic_write_text(listed, "".join(f"{rel}\n" for rel in rels))
+        # what was created there again since then is newer work: left alone
+        return ["copy", *((cloud, local) if lost == "local" else (local, cloud)),
+                "--files-from-raw", str(listed), "--ignore-existing", *common,
+                "--drive-skip-gdocs", "--skip-links"]
     common += ["--filter-from", str(_filters_file(profile)),
                "--drive-skip-gdocs", "--skip-links"]
     # a folder per run, or a second change would replace the first backup

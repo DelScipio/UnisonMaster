@@ -19,9 +19,10 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from .log_model import classify, skipped_deletion_path  # re-exported: callers import it from here
+from .log_model import classify, skipped_deletion_path, skipped_path  # re-exported: callers import it from here
 from .unison_cmd import (
-    backup_args, cleanup_wrapper, common_args, direction, prepare_unison_process, roots,
+    backup_args, backup_dir, cleanup_wrapper, common_args, direction, prepare_unison_process,
+    roots,
 )
 
 _WIPE_SNIPPET = "has been completely emptied"
@@ -57,10 +58,10 @@ def _base_args(profile: dict) -> list[str]:
     a deletion nor restoring one works. Every caller either limits the run
     with -path or guards the surviving root with -nodeletion.
 
-    The losing version is kept as a local versioned copy (see backup_args).
+    The losing version is kept in that side's backup_dir().
     """
     return (roots(profile) + ["-batch", "-auto", "-confirmbigdel=false"]
-            + common_args(profile) + backup_args())
+            + common_args(profile) + backup_args(profile))
 
 
 def apply_deletion_args(profile: dict, rels: list[str]) -> list[str]:
@@ -71,15 +72,21 @@ def apply_deletion_args(profile: dict, rels: list[str]) -> list[str]:
     return args
 
 
-def restore_args(profile: dict, direction: str, rels: list[str]) -> list[str]:
+def restore_args(profile: dict, direction: str, rels: list[str],
+                 only_missing: bool = False) -> list[str]:
     """Make the side that still has rels win. direction names the side that
-    LOST them (deletion_direction), so "remote" forces the local root. The
-    Conflicts dialog uses it too, to make the side the user picked win."""
+    LOST them, so "remote" forces the local root. The Conflicts dialog uses it
+    too, to make the side the user picked win.
+
+    only_missing brings back what is gone and touches nothing else: whatever
+    was created there since the deletion was held back is skipped (exit 1)."""
     if direction not in ("remote", "local"):
         raise ValueError(f"restore_args: direction must be 'remote' or 'local', got {direction!r}")
     the_roots = roots(profile)
-    force = the_roots[0] if direction == "remote" else the_roots[1]
+    force, lost = the_roots if direction == "remote" else reversed(the_roots)
     args = _base_args(profile) + ["-force", force]
+    if only_missing:
+        args += ["-noupdate", lost, "-nodeletion", lost]
     for rel in rels:
         args += ["-path", rel]
     return args
@@ -110,17 +117,20 @@ def wipe_delete_all_args(profile: dict) -> list[str]:
 
 
 def resolution_jobs(
-    profile: dict, deletions: dict[str, str], action: str, rels: list[str]
+    profile: dict, deletions: dict[str, str], action: str, rels: list[str],
+    replaced: set[str] = frozenset(),
 ) -> list[list[str]]:
     """Unison invocations resolving rels: 'restore' needs one per surviving
-    side (-force must name a single root), and very long lists are split."""
+    side (-force must name a single root), and very long lists are split.
+    replaced holds the rels that something else took the place of: bringing
+    those back has to remove it."""
     if action == "apply":
         return [apply_deletion_args(profile, some) for some in path_batches(rels)]
-    by_dir: dict[str, list[str]] = {}
+    groups: dict[tuple[str, bool], list[str]] = {}
     for rel in rels:
-        by_dir.setdefault(deletions[rel], []).append(rel)
-    return [restore_args(profile, d, some)
-            for d, rs in by_dir.items() for some in path_batches(rs)]
+        groups.setdefault((deletions[rel], rel not in replaced), []).append(rel)
+    return [restore_args(profile, d, some, only_missing)
+            for (d, only_missing), rs in groups.items() for some in path_batches(rs)]
 
 
 def path_batches(rels: list[str]) -> list[list[str]]:
@@ -139,7 +149,8 @@ def _paths_of(args: list[str]) -> list[str]:
 
 def run_unison_job(parent, profile: dict, main, args: list[str], on_done):
     """One-shot unison QProcess with the usual env/sshcmd wrapper; logs what
-    it did and calls on_done(exit_code), -1 if it could not even start."""
+    it did and calls on_done(exit_code), -1 if it could not even start. The
+    items unison skipped end up in the returned process's "skipped" property."""
     proc, wrapper, extra = prepare_unison_process(parent, profile)
     pair = profile.get("name") or os.path.basename(profile["local"].rstrip("/"))
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -150,6 +161,9 @@ def run_unison_job(parent, profile: dict, main, args: list[str], on_done):
         *lines, rest = re.split(
             r"[\r\n]+", rest + decoder.decode(bytes(proc.readAllStandardOutput())))
         for line in lines:
+            path = skipped_deletion_path(line) or skipped_path(line)
+            if path is not None:
+                proc.setProperty("skipped", [*(proc.property("skipped") or []), path])
             result = classify(line)
             if result:
                 main.log_event(pair, *result)
@@ -184,8 +198,10 @@ def stop_job(proc: QProcess | None):
 class DeletionsDialog(QDialog):
     """Held deletions: apply to the other side, restore, or postpone."""
 
-    def __init__(self, row, deletions: dict[str, str]):
+    def __init__(self, row, deletions: dict[str, str], replaced: set[str] = frozenset()):
         super().__init__(row)
+        self.replaced = set(replaced)         # rels that something else took the place of
+        self._cancelled = False               # Stop all ended the run
         self.row = row
         self.profile = row.profile
         self.main = row.main
@@ -216,7 +232,7 @@ class DeletionsDialog(QDialog):
         apply_all.clicked.connect(self._apply_all)
         restore_all = QPushButton("Restore all")
         restore_all.setToolTip("Copy every held item back from the side that still has it")
-        restore_all.clicked.connect(lambda: self._run("restore", list(self.deletions)))
+        restore_all.clicked.connect(lambda: self._run("restore", self._plain()))
         self._buttons += [apply_all, restore_all]
 
         top = QHBoxLayout()
@@ -261,15 +277,22 @@ class DeletionsDialog(QDialog):
 
     # ---------- cards ----------
 
-    def add_deletions(self, deletions: dict[str, str]):
+    def add_deletions(self, deletions: dict[str, str], replaced: set[str] = frozenset()):
         """Deletions held back since the dialog was opened."""
         self.deletions.update(deletions)
+        self.replaced = (self.replaced - deletions.keys()) | set(replaced)
         self._fill_cards()
         if not self._proc:
             self._refresh_info()
 
+    def _plain(self) -> list[str]:
+        """What the buttons for everything act on. Something that was replaced
+        still holds the only copy of the original on the other side, so it is
+        decided one by one."""
+        return [rel for rel in self.deletions if rel not in self.replaced]
+
     def _fill_cards(self):
-        for rel in self.deletions:
+        for rel in sorted(self.deletions, key=lambda rel: rel not in self.replaced):
             if len(self._widgets) >= MAX_CARDS:
                 break
             if rel not in self._widgets:
@@ -285,6 +308,10 @@ class DeletionsDialog(QDialog):
         direction = self.deletions[rel]
         side = "deleted on the server" if direction == "remote" else "deleted locally"
         survivor = "local copy" if direction == "remote" else "server copy"
+        if rel in self.replaced:
+            side = ("replaced by a link, a file or a folder "
+                    + ("on the server" if direction == "remote" else "on this computer")
+                    + "; the original is still on the other side")
 
         label = QLabel(f"<b>{escape(rel)}</b><br>"
                        f'<span style="color:#8b93a1;">{side}</span>')
@@ -293,9 +320,10 @@ class DeletionsDialog(QDialog):
         apply_btn = QPushButton("Apply deletion")
         apply_btn.setToolTip(f"Delete the {survivor} too")
         restore_btn = QPushButton("Restore")
-        restore_btn.setToolTip(f"Copy the {survivor} back to the other side")
+        restore_btn.setToolTip(f"Copy the {survivor} back to the other side" + (
+            ", in place of what replaced it" if rel in self.replaced else ""))
         apply_btn.clicked.connect(lambda _=False, r=rel: self._run("apply", [r]))
-        restore_btn.clicked.connect(lambda _=False, r=rel: self._run("restore", [r]))
+        restore_btn.clicked.connect(lambda _=False, r=rel: self._restore_one(r))
         self._buttons += [apply_btn, restore_btn]
 
         hbox = QHBoxLayout(frame)
@@ -309,7 +337,9 @@ class DeletionsDialog(QDialog):
 
     def _refresh_info(self):
         n = len(self.deletions)
-        self.info.setText(f"{n} deletion{'s' if n != 1 else ''} held back")
+        one_by_one = n - len(self._plain())
+        self.info.setText(f"{n} deletion{'s' if n != 1 else ''} held back" + (
+            f", {one_by_one} to decide one by one" if one_by_one else ""))
 
     def _set_buttons_enabled(self, enabled: bool):
         for btn in self._buttons:
@@ -318,33 +348,47 @@ class DeletionsDialog(QDialog):
     # ---------- resolution ----------
 
     def _apply_all(self):
-        n = len(self.deletions)
-        if QMessageBox.warning(
+        rels = self._plain()
+        n = len(rels)
+        if rels and QMessageBox.warning(
             self, "Apply all deletions?",
             f"Delete {n} item{'s' if n != 1 else ''} from the side that still has "
-            "them?\n\nEach one is kept there as a hidden .unison.bak.* copy.",
+            f"them?\n\nA copy of each one is kept there, in ~/{backup_dir(self.profile)}.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         ) == QMessageBox.StandardButton.Yes:
-            self._run("apply", list(self.deletions))
+            self._run("apply", rels)
+
+    def _restore_one(self, rel: str):
+        side = "the server" if self.deletions[rel] == "remote" else "this computer"
+        if rel not in self.replaced or QMessageBox.warning(
+            self, "Replace what is there now?",
+            f"Something else has taken the place of “{rel}” on {side}. Restoring puts the "
+            "original back in its place.\n\nA copy of what is there now is kept on that "
+            f"side, in ~/{backup_dir(self.profile)}.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) == QMessageBox.StandardButton.Yes:
+            self._run("restore", [rel])
 
     def _run(self, action: str, rels: list[str]):
         if self._proc or not rels:
             return
         watching = self.row.watch_btn.isChecked()
-        if self.row.engine.is_busy() and not watching:
+        if self.row.engine.is_held() or (self.row.engine.is_busy() and not watching):
             QMessageBox.information(
                 self, "Sync in progress",
                 "This pair is syncing right now. Try again when it is done.")
             return
         # two unisons on the same replicas collide: pause an active watch
         # and keep everything else off the pair for the rerun
+        self._cancelled = False
         self._was_watching = watching
         if watching:
             self.row.stop_watch()
             self.row.engine.wait_stopped()
         self.row.engine.hold()
-        jobs = resolution_jobs(self.profile, self.deletions, action, rels)
+        jobs = resolution_jobs(self.profile, self.deletions, action, rels, self.replaced)
         # pair each job's args back up with the rels it resolves: 'apply' is
         # one job for every rel, 'restore' is one job per surviving side —
         # recover that grouping from the args' own -path list so a failure
@@ -359,9 +403,10 @@ class DeletionsDialog(QDialog):
 
     def _next_job(self, code: int, done_rels: list[str]):
         if code != 0:
+            how, level = (("stopped", "warn") if self._cancelled
+                          else (f"failed (code {code})", "error"))
             self.main.log(
-                f"[{self.row.display_name()}] deletion resolution failed (code {code}).",
-                level="error")
+                f"[{self.row.display_name()}] deletion resolution {how}.", level=level)
             # jobs before the failed one already ran to completion (their
             # rels are already folded into done_rels): keep them resolved
             # (same recovery ConflictsDialog._apply_finished gets via its
@@ -377,8 +422,7 @@ class DeletionsDialog(QDialog):
         args, rels = self._jobs.pop(0)
         self._proc = run_unison_job(
             self, self.profile, self.main, args,
-            lambda job_code, rels=rels: self._job_done(
-                job_code, done_rels + rels if job_code == 0 else done_rels))
+            lambda job_code, rels=rels: self._job_done(job_code, done_rels, rels))
 
     def _complete_rels(self, rels: list[str]):
         if not rels:
@@ -393,9 +437,31 @@ class DeletionsDialog(QDialog):
                 frame.deleteLater()
         self.row.deletions_handled(rels)
 
-    def _job_done(self, code: int, done_rels: list[str]):
+    def _job_done(self, code: int, done_rels: list[str], rels: list[str]):
+        skipped = (self._proc.property("skipped") if self._proc else None) or []
         self._proc = None
-        self._next_job(code, done_rels)
+        if code == 1 and skipped:
+            # not a failure: these changed since the deletion was held back, so
+            # they are no longer what the user decided about
+            n = len(skipped)
+            self.main.log(
+                f"[{self.row.display_name()}] {n} item{'s' if n != 1 else ''} changed in the "
+                f"meantime and {'were' if n != 1 else 'was'} left alone, for example "
+                f"{skipped[0]}. The next sync shows what is left to decide.", level="warn")
+            code = 0
+        self._next_job(code, done_rels + rels if code == 0 else done_rels)
+
+    def forget_watch(self):
+        """The user stopped the watch: do not put it back after the run."""
+        self._was_watching = False
+
+    def cancel(self):
+        """Stop all: end the run without blocking, and leave the watch off."""
+        self.forget_watch()
+        self._cancelled = True
+        self._jobs = []
+        if self._proc:
+            self._proc.terminate()
 
     def _finish_run(self):
         self._fill_cards()
@@ -483,8 +549,7 @@ def offer_wipe_recovery(row, resume_watch: bool = False):
             row, "Delete every file?",
             f"Delete ALL files of “{row.display_name()}” on {alive}?\n\n"
             f"{p['local'] if alive == here else p['remote']}\n\n"
-            "The files are only renamed to hidden .unison.bak.* copies in that same "
-            "folder, so do not empty it by hand if you may still need them.",
+            f"A copy of each one is kept there, in ~/{backup_dir(p)}.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         ) != QMessageBox.StandardButton.Yes:
@@ -510,8 +575,9 @@ def offer_wipe_recovery(row, resume_watch: bool = False):
         else:
             ok, level = f"failed (code {code})", "error"
         row.main.log(f"[{row.display_name()}] wipe recovery {ok}.", level=level)
-        if resume_watch and code in (0, 1):
+        if resume_watch and code in (0, 1) and not row.engine.job_cancelled:
             row.start_watch()
 
     row.engine.hold()
+    row.engine.job_cancelled = False
     row.engine.job = run_unison_job(row, p, row.main, args, _done)

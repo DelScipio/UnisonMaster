@@ -54,6 +54,7 @@ class Lab:
         self.a, self.b = tmp_path / "a", tmp_path / "b"
         self.remote_home = tmp_path / "remote-home"
         self.fail_file = tmp_path / "offline"
+        self.home = tmp_path / "home"
         bin_dir = tmp_path / "bin"
         for d in (self.a, self.b, self.remote_home, bin_dir, tmp_path / "home"):
             d.mkdir()
@@ -77,16 +78,27 @@ class Lab:
         }
 
     def run(self, args):
-        """Run unison with args to completion; returns (exit code, output)."""
+        """Run unison with args to completion, from the home folder like the
+        app does; returns (exit code, output)."""
+        (self.home / ".unison").mkdir(exist_ok=True)
         done = subprocess.run(
-            ["unison", *args, "-sshcmd", self.ssh], stdin=subprocess.DEVNULL,
+            ["unison", *args, "-sshcmd", self.ssh], cwd=self.home, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         return done.returncode, done.stdout
+
+    def kept(self, side):
+        """{relative path: content} of the versions a side ("a" or "b") lost."""
+        homes = [self.home, self.home.parent] if side == "a" else [self.remote_home]
+        found = {}
+        for home in homes:
+            for folder in [*home.glob(".unison/backup*"), *home.glob("unison/backup*")]:
+                found.update(self.tree(folder))
+        return found
 
     @staticmethod
     def tree(root):
         """{relative path: content} of every regular file under root."""
-        return {str(p.relative_to(root)): p.read_text()
+        return {str(p.relative_to(root)): p.read_text(errors="replace")
                 for p in sorted(root.rglob("*")) if p.is_file()}
 
 

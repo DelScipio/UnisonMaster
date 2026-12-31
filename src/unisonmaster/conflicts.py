@@ -11,6 +11,7 @@ import re
 import shlex
 from datetime import datetime
 from html import escape
+from pathlib import PurePosixPath
 
 from PySide6.QtCore import QProcess, Qt
 from PySide6.QtWidgets import (
@@ -22,7 +23,7 @@ from .config import load_settings
 from .deletion_guard import MAX_CARDS, path_batches, restore_args, run_unison_job, stop_job
 from .log_model import fatal_reason
 from .unison_cmd import (
-    cleanup_wrapper, common_args, deletion_guard_args, escape_pattern,
+    backup_args, backup_dir, cleanup_wrapper, common_args, deletion_guard_args, escape_pattern,
     prepare_unison_process, process_env_and_sshcmd, roots, ssh_base_options,
 )
 
@@ -44,14 +45,19 @@ def parse_conflicts(out: str) -> dict[str, tuple[str, str]]:
     return found
 
 
-def settle_dates_args(profile: dict, others: list[str]) -> list[str]:
-    """A sync that also gives files with the same content on both sides the
-    newer date and permissions. The real conflicts (others) are left out; if
-    another appears meanwhile, -copyonconflict keeps the losing version."""
+def settle_dates_args(profile: dict, dates: list[str], others: list[str]) -> list[str]:
+    """Give the files in dates, with the same content on both sides, the newer
+    date and permissions. Nothing else is looked at, except what is inside a
+    folder among them: the real conflicts there (others) are left out. A file
+    edited meanwhile keeps its newer version, and the other is backed up."""
     args = (roots(profile) + ["-batch", "-auto"] + deletion_guard_args(profile)
-            + common_args(profile) + ["-prefer", "newer", "-copyonconflict"])
+            + common_args(profile) + ["-prefer", "newer"] + backup_args(profile))
+    chosen = set(dates)
     for rel in others:
-        args += ["-ignore", "Path " + escape_pattern(rel)]
+        if any(str(folder) in chosen for folder in PurePosixPath(rel).parents):
+            args += ["-ignore", "Path " + escape_pattern(rel)]
+    for rel in dates:
+        args += ["-path", rel]
     return args
 
 
@@ -385,8 +391,8 @@ class ConflictsDialog(QDialog):
                 self, "Resolve all conflicts?",
                 f"Replace the {loser} version of {len(paths)} files ({arrow})?\n\n"
                 "Files deleted on the side you keep are deleted on the other one too. "
-                "Each replaced or deleted version stays next to the original as a hidden "
-                ".unison.bak.* copy.",
+                "A copy of each replaced or deleted version is kept on its side, in "
+                f"~/{backup_dir(self.profile)}.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,
             ) != QMessageBox.StandardButton.Yes:
@@ -403,7 +409,8 @@ class ConflictsDialog(QDialog):
         dates = self._date_only()
         others = list(self.conflicts.keys() - set(dates))
         self._run_jobs(f"Settling {len(dates)} date-only differences",
-                       [settle_dates_args(self.profile, others)])
+                       [settle_dates_args(self.profile, some, others)
+                        for some in path_batches(dates)])
 
     def _run_jobs(self, what: str, jobs: list[list[str]]):
         self._resolving, self._jobs = what, jobs

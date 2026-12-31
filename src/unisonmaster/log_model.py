@@ -40,6 +40,8 @@ _SKIPPED_DELETE_RE = re.compile(r"^\s*skipped: (.+) \(would delete .*\)\s*$")
 # changed here but deleted there reads "(conflicting updates)" instead.
 _SKIPPED_CONFLICT_RE = re.compile(r"^\s*skipped: (.+) \((?:.+ changed on both sides|conflicting updates)\)\s*$")
 
+_SKIPPED_RE = re.compile(r"^\s*skipped: (.+) \([^()]*\)\s*$")
+
 # the lines unison prints after the summary, one per skipped or failed item
 _DETAIL_RE = re.compile(r"^\s*(?:skipped|failed): .")
 
@@ -120,9 +122,32 @@ def skipped_deletion_path(line: str) -> str | None:
     return m.group(1) if m else None
 
 
+# "deleted  <=?=>            path  ": the plan's line for an item the guard holds
+# back, with what happened locally and on the server in fixed-width columns
+_HELD_PLAN_RE = re.compile(r"^(.{8}) <=\?=> (.{8})   (.+)  $")
+
+
+def held_change(line: str) -> tuple[str, str, str] | None:
+    """(path, side that lost it, what happened there) from such a line. What
+    happened is "deleted", or e.g. "new link" when something else replaced it."""
+    m = _HELD_PLAN_RE.match(line)
+    if not m:
+        return None
+    here, there = m.group(1).strip(), m.group(2).strip()
+    if here == "deleted" or (here and there != "deleted"):
+        return m.group(3), "local", here
+    return (m.group(3), "remote", there) if there else None
+
+
 def skipped_conflict_path(line: str) -> str | None:
     """The path in a unison 'skipped: … (… changed on both sides)' line, if any."""
     m = _SKIPPED_CONFLICT_RE.match(line)
+    return m.group(1) if m else None
+
+
+def skipped_path(line: str) -> str | None:
+    """The path in any other unison 'skipped: … (why)' line."""
+    m = _SKIPPED_RE.match(line)
     return m.group(1) if m else None
 
 

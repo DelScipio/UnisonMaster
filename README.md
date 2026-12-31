@@ -27,7 +27,7 @@ Built with Python and PySide6. Add folder pairs, sync them on demand, or keep th
 - **Test connection** — in the pair form: checks the login, Unison and its version on both sides, `unison-fsmonitor`, and whether the remote folder exists and can be written. It changes nothing and needs only a shell on the server.
 - **Checked pairs** — the form refuses system folders and duplicate pairs, and asks before overlapping folders, your whole home folder, or a one-way copy.
 - **Transfer progress** — unison's `%`/ETA output is parsed into a slim per-card progress bar plus a status bar at the bottom that cycles between all active syncs every few seconds; the log stays clean (files only, no progress spam or blank lines).
-- **Conflict manager** — per-pair *Conflicts* button scans the pair without propagating anything, lists files changed on both sides with local/remote modification times (newest highlighted), and resolves each file — or all of them — in either direction (`local → remote` / `remote → local`). Files that differ only in date or permissions, typical of a first sync between two existing copies, can be settled in one go. The replaced version stays next to the file as a hidden `.unison.bak.*` copy, which is never synced.
+- **Conflict manager** — per-pair *Conflicts* button scans the pair without propagating anything, lists files changed on both sides with local/remote modification times (newest highlighted), and resolves each file — or all of them — in either direction (`local → remote` / `remote → local`). Files that differ only in date or permissions, typical of a first sync between two existing copies, can be settled in one go. The replaced version is kept on the side that had it, in that pair's own folder `~/.unison/backup-<name>-<id>` (the latest and up to 5 older ones per file, hidden files included), never next to the file, where it would break Git repositories.
 - **Ignore patterns** — free-form editor in native Unison syntax (`Name`, `Path`, `BelowPath`, `Regex`) plus a wizard with live preview, wildcard help, file/folder pickers, and one-click patterns. *Add code preset* skips what tools can recreate (`node_modules`, virtual environments, caches) and is offered on every new pair; it leaves out `build`, `lib`, `.env` and databases on purpose, since projects keep real data there.
 - **Git repositories** — synced whole, history included, but pointed out: use Git on one side at a time. *Skip worktree records* leaves out `.git/worktrees` and `.claude/worktrees`, whose paths are valid on one computer only.
 - **Ignore packs** — browse the [github/gitignore](https://github.com/github/gitignore) template database (~250 templates: Python, Node, Rust, IDEs, OSes, …) with search-as-you-type, preview each template converted to Unison syntax, and insert it in one click; templates are cached for a week so it also works offline (negations `!` and `a/**/b` globs are skipped and reported, since `-ignore` can't express them). These templates are written for Git: many also skip `.env`, databases or `build`, so check them before inserting.
@@ -79,7 +79,7 @@ python3 -m venv .venv
 3. **Watch** — toggle continuous sync. The button stays green while the daemon is active; it survives connection drops and can be stopped by clicking again.
 4. **Conflicts** — when a card shows *N conflicts to settle*, pick which version to keep. A watch pauses while the dialog is open.
 5. **Ignores** — edit exclusion patterns by hand or through the wizard.
-6. Use the toolbar to sync/watch **all** pairs or just the **checked** ones, and **Stop all** to shut everything down.
+6. Use the toolbar to sync/watch **all** pairs or just the **checked** ones, and **Stop all** to shut everything down, including what a dialog is running; a watch stays off until you start it again.
 
 ### One-way pairs
 
@@ -87,7 +87,7 @@ python3 -m venv .venv
 |---|---|---|
 | New file on the source | copied | copied |
 | New file on the target | copied back | left alone |
-| File changed on the target | copied back | **overwritten** by the source; the last 5 versions are kept in `~/.unison/backup` on the target |
+| File changed on the target | copied back | **overwritten** by the source; the latest version and up to 5 older ones are kept in `~/.unison/backup-<name>-<id>` on the target |
 | File deleted on the source | held until you confirm (guard on) | stays on the target |
 | File deleted on the target | held until you confirm (guard on) | copied again |
 
@@ -120,7 +120,8 @@ unison <local> ssh://<user>@<host>:<port>/<remote> \
     -batch -auto \
     [-nodeletion <local> -nodeletion <remote>] \
     [-force <source> -nodeletion <both> -nocreation <source> -noupdate <source>
-     -backup "Name *" -backuploc central -maxbackups 5] \
+     -backup "Name *" -backup "Name .*" -backuploc central
+     -backupdir .unison/backup-<name>-<id> -backupprefix ".unison.bak.$VERSION." -maxbackups 5] \
     -times \
     -sshargs "-o StrictHostKeyChecking=accept-new
               -o ControlMaster=auto -o ControlPath=<runtime>/um-%C -o ControlPersist=600

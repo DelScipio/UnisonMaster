@@ -85,7 +85,7 @@ def test_deleted_side_says_that_it_deletes(lab, row, wait_until):
     to_local.click()
     _settled(dlg, wait_until)
     assert not (lab.a / "f").exists()
-    assert (lab.a / ".unison.bak.0.f").read_text() == "edited"
+    assert lab.kept("a") == {"f": "edited"}
     dlg.done(0)
 
 
@@ -132,4 +132,27 @@ def test_scan_that_cannot_start_does_not_hang(row, monkeypatch, tmp_path, wait_u
     monkeypatch.setenv("PATH", str(tmp_path))
     dlg = cf.ConflictsDialog(row)
     wait_until(lambda: "failed" in dlg.info.text().lower())
+    dlg.done(0)
+
+
+def test_settling_dates_touches_nothing_else(lab, row, wait_until):
+    for name in ("edited", "keep"):
+        (lab.a / name).write_text(name)
+    row.run_sync()
+    wait_until(lambda: row.process is None)
+    names = [" lead", "sp ", "a -> b"]  # unison trims and splits these in patterns
+    for name in (*names, "same"):
+        (lab.a / name).write_text("mine" if name in names else "same")
+        (lab.b / name).write_text("theirs" if name in names else "same")
+        os.utime(lab.a / name, (1e9, 1e9))
+    lab.a.chmod(0o700)  # the pair's own folder differs too
+    lab.b.chmod(0o750)
+    (lab.a / "edited").write_text("a routine change")
+    dlg = _scan(row, wait_until)
+    dlg.dates_btn.click()
+    _settled(dlg, wait_until)
+    assert (lab.a / "same").stat().st_mtime > 1.1e9
+    rest = {"edited": "a routine change", "keep": "keep", "same": "same"}
+    assert lab.tree(lab.a) == {**dict.fromkeys(names, "mine"), **rest}
+    assert lab.tree(lab.b) == {**dict.fromkeys(names, "theirs"), **rest, "edited": "edited"}
     dlg.done(0)
