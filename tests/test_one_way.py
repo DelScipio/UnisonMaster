@@ -13,12 +13,11 @@ from unisonmaster.profile_row import ProfileRow
 
 @pytest.fixture(params=["to_remote", "to_local"])
 def way(request, lab):
-    """(lab, source folder, target folder, ~/.unison on the target)"""
+    """(lab, source folder, target folder, the target's side)"""
     lab.profile["direction"] = request.param
-    remote_state, local_state = lab.remote_home / ".unison", lab.a.parent / "unison"
     if request.param == "to_remote":
-        return lab, lab.a, lab.b, remote_state
-    return lab, lab.b, lab.a, local_state
+        return lab, lab.a, lab.b, "b"
+    return lab, lab.b, lab.a, "a"
 
 
 def _sync(lab):
@@ -32,7 +31,7 @@ def test_two_way_pairs_keep_their_flags(lab):
 
 
 def test_first_sync_between_two_full_folders(way):
-    lab, src, dst, state = way
+    lab, src, dst, side = way
     (src / "f").write_text("source")
     (dst / "f").write_text("target, newer")
     os.utime(src / "f", (1e9, 1e9))
@@ -42,8 +41,7 @@ def test_first_sync_between_two_full_folders(way):
     assert _sync(lab)[0] in (0, 1)
     assert lab.tree(src) == before
     assert lab.tree(dst) == {"f": "source", "only-src": "s", "only-dst": "d"}
-    kept = [p for p in (state / "backup").rglob("*") if p.is_file()]
-    assert [p.read_text() for p in kept] == ["target, newer"]
+    assert lab.kept(side) == {"f": "target, newer"}
 
 
 @pytest.mark.parametrize("guard", [True, False])

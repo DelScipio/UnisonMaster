@@ -1,7 +1,7 @@
 """Deletion guard: skipped-line parsing, direction, and rerun args."""
 
 import pytest
-from PySide6.QtWidgets import QFrame
+from PySide6.QtWidgets import QFrame, QMessageBox, QPushButton
 
 import unisonmaster.deletion_guard as dg
 import unisonmaster.unison_cmd as uc
@@ -135,15 +135,15 @@ def test_wipe_delete_all_args_disables_confirmbigdel_once(settings):
     assert "-nodeletion" not in args
 
 
-def test_destructive_reruns_keep_local_versioned_copies(settings):
-    # -force restores and approved applies preserve the loser next to its
-    # original; no absolute backupdir is ever sent to the remote host
+def test_destructive_reruns_keep_versioned_copies(settings):
+    # -force restores and approved applies preserve the loser in its own
+    # side's backup_dir(); no absolute path is ever sent to the remote host
     for args in (dg.apply_deletion_args(PROFILE, ["f1.txt"]),
                  dg.restore_args(PROFILE, "remote", ["f1.txt"]),
                  dg.wipe_recovery_args(PROFILE, LOCAL_ROOT, REMOTE_ROOT),
                  dg.wipe_delete_all_args(PROFILE)):
-        assert args[args.index("-backuploc") + 1] == "local"
-        assert "-backupdir" not in args
+        assert args[args.index("-backuploc") + 1] == "central"
+        assert args[args.index("-backupdir") + 1] == uc.backup_dir(PROFILE)
 
 def test_resolution_jobs_apply_is_one_run_without_force(settings):
     deletions = {"f1.txt": "remote", "old/": "local"}
@@ -189,6 +189,9 @@ class StubEngine:
         self.held = 0
 
     def is_busy(self):
+        return False
+
+    def is_held(self):
         return False
 
     def wait_stopped(self):
@@ -329,7 +332,8 @@ def test_dialog_restores_and_applies_for_real(lab, wait_until):
     dlg._run("apply", ["gone"])
     wait_until(lambda: not dlg.deletions)
     assert not (lab.a / "gone").exists()
-    assert (lab.a / ".unison.bak.0.gone").read_text() == "gone"
+    assert lab.kept("a") == {"gone": "gone"}
+    assert "gone" not in str(lab.tree(lab.a))
     assert not row.engine.is_busy()
     row.deleteLater()
 
@@ -352,11 +356,113 @@ def test_open_dialog_gains_new_deletions_and_caps_its_cards(dialog, monkeypatch)
     assert "4 more" in dlg.more_label.text()
 
 
-def test_accepting_a_wipe_leaves_hidden_copies(lab):
+def test_accepting_a_wipe_keeps_copies(lab):
     for name in ("f", "g"):
         (lab.a / name).write_text(name)
     lab.run(uc.build_argv(lab.profile))
     for name in ("f", "g"):
         (lab.a / name).unlink()
     assert lab.run(dg.wipe_delete_all_args(lab.profile))[0] == 0
-    assert lab.tree(lab.b) == {".unison.bak.0.f": "f", ".unison.bak.0.g": "g"}
+    assert lab.tree(lab.b) == {}
+    assert lab.kept("b") == {"f": "f", "g": "g"}
+
+
+def test_restore_leaves_a_file_created_again_meanwhile(lab, wait_until):
+    row, dlg = _held_dialog(lab, wait_until, ["again", "gone"])
+    wait_until(lambda: row.process is None)
+    (lab.b / "again").write_text("new work")
+    dlg._run("restore", ["again", "gone"])
+    wait_until(lambda: dlg._proc is None)
+    assert lab.tree(lab.b) == {"again": "new work", "gone": "gone", "keep": "keep"}
+    assert any("left alone" in line and "again" in line for line in row.main.lines)
+    row.run_sync()
+    wait_until(lambda: row.process is None)
+    assert (lab.a / "again").read_text() == "new work"
+    row.deleteLater()
+
+
+def test_folder_replaced_by_a_link_is_not_a_plain_deletion(lab, wait_until, monkeypatch, tmp_path):
+    from test_profile_row import StubMain as RowMain
+    from unisonmaster.profile_row import ProfileRow
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (lab.a / "data").mkdir()
+    for name in ("data/x", "gone", "keep"):
+        (lab.a / name).write_text(name)
+    row = ProfileRow(RowMain(), lab.profile)
+    row.run_sync()
+    wait_until(lambda: row.process is None)
+    (lab.a / "data/x").unlink()
+    (lab.a / "data").rmdir()
+    (lab.a / "data").symlink_to(elsewhere)
+    (lab.a / "gone").unlink()
+    row.run_sync()
+    wait_until(lambda: row._deletions_dlg is not None)
+    wait_until(lambda: row.process is None)
+    dlg = row._deletions_dlg
+    assert dlg.deletions == {"data": "local", "gone": "local"}  # not "deleted on the server"
+
+    asked = []
+    answer = QMessageBox.StandardButton.Cancel
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: asked.append(a[2]) or answer)
+
+    def click(text, card=None):
+        root = dlg._widgets[card] if card else dlg
+        next(b for b in root.findChildren(QPushButton) if b.text() == text).click()
+        wait_until(lambda: dlg._proc is None)
+
+    click("Restore all")  # leaves out what has to be decided one by one
+    assert (lab.a / "gone").exists() and (lab.a / "data").is_symlink()
+    assert (lab.b / "data/x").read_text() == "data/x" and list(dlg.deletions) == ["data"]
+    click("Restore", "data")
+    assert "taken the place" in asked[-1] and (lab.a / "data").is_symlink()
+    answer = QMessageBox.StandardButton.Yes
+    click("Restore", "data")
+    assert not (lab.a / "data").is_symlink() and (lab.a / "data/x").read_text() == "data/x"
+    assert (lab.b / "data/x").exists() and not (lab.b / "data").is_symlink()
+    row.deleteLater()
+
+
+def test_no_second_unison_while_another_dialog_uses_the_pair(lab, wait_until, monkeypatch):
+    row, dlg = _held_dialog(lab, wait_until, ["f"])
+    wait_until(lambda: row.process is None)
+    told = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: told.append(a[2]))
+    row.engine.hold()            # e.g. "Copy everything back" is running
+    row.watch_btn.setChecked(True)
+    dlg._run("restore", ["f"])
+    assert dlg._proc is None and told and row.engine._on_hold
+    row.watch_btn.setChecked(False)
+    row.engine.release()
+    row.deleteLater()
+
+
+@pytest.mark.parametrize("busy", ["deletions", "paused", "recovery"])
+def test_stop_all_keeps_the_watch_off(lab, wait_until, monkeypatch, busy):
+    from unisonmaster.main_window import MainWindow
+
+    row, dlg = _held_dialog(lab, wait_until, ["f"])
+    wait_until(lambda: row.process is None)
+    started = []
+    monkeypatch.setattr(row.engine, "_start_unison", lambda watch: started.append(watch))
+    window = type("W", (), {"rows": [row]})()
+    row.watch_btn.setChecked(True)
+    if busy == "deletions":
+        dlg._run("restore", ["f"])
+        MainWindow.stop_all(window)
+        wait_until(lambda: dlg._proc is None)
+        assert "f" in dlg.deletions  # stopped, not done
+    elif busy == "paused":  # the Conflicts dialog, closed after Stop all in the tray
+        with row._paused():
+            MainWindow.stop_all(window)
+    else:
+        row.watch_btn.setChecked(False)
+        monkeypatch.setattr(QMessageBox, "exec", lambda _box: 0)
+        monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: next(
+            b for b in box.buttons() if b.text() == "Copy everything back"))
+        dg.offer_wipe_recovery(row, resume_watch=True)
+        MainWindow.stop_all(window)
+        wait_until(lambda: not row.engine.is_busy())
+    assert started == [] and not row.is_watch_on() and not row.engine.is_busy()
+    row.deleteLater()

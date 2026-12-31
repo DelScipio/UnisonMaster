@@ -3,6 +3,7 @@
 import os
 
 import pytest
+from PySide6.QtWidgets import QMessageBox
 
 import unisonmaster.config as config
 import unisonmaster.rclone_cmd as rc
@@ -207,3 +208,68 @@ def test_the_card_names_the_account(cloud_lab, row):
     assert "Google Drive" in row.remote_label.text()
     assert "Google Drive:My Stuff" in row.remote_label.toolTip()
     assert not row.conflicts_btn.isEnabled()
+
+
+def test_only_the_deletions_shown_are_applied(cloud_lab, row, wait_until):
+    for name in ("shown", "later1", "later2", "later3", "keep"):
+        (cloud_lab.a / name).write_text(name)
+    _sync(row, wait_until)
+    (cloud_lab.a / "shown").unlink()
+    _sync(row, wait_until)
+    for n in (1, 2, 3):
+        (cloud_lab.a / f"later{n}").unlink()
+    row.engine.settle("apply")
+    _sync(row, wait_until)
+    assert set(cloud_lab.tree(cloud_lab.b)) == {"shown", "later1", "later2", "later3", "keep"}
+    assert len(row.engine._pending_deletions) == 4 and row.prompts == ["deletions"] * 2
+    row.engine.settle("apply")
+    _sync(row, wait_until)
+    assert cloud_lab.tree(cloud_lab.b) == {"keep": "keep"} and _errors(row) == []
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_bringing_back_restores_only_what_is_missing(cloud_lab, row, wait_until, side):
+    for name in ("d/ gone é", "again", "edited", "keep"):
+        path = cloud_lab.a / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(name)
+    _sync(row, wait_until)
+    here = getattr(cloud_lab, side)
+    (here / "d/ gone é").unlink()
+    (here / "again").unlink()
+    _sync(row, wait_until)
+    assert len(row.engine._pending_deletions) == 2
+    (here / "again").write_text("new work")
+    os.utime(here / "again", (1.5e9, 1.5e9))  # older than the deleted one
+    (cloud_lab.a / "edited").write_text("mine")
+    (cloud_lab.b / "edited").write_text("theirs")
+    row.engine.settle("back")
+    _sync(row, wait_until)
+    assert _errors(row) == [] and _in_sync(cloud_lab)
+    tree = cloud_lab.tree(cloud_lab.a)
+    assert tree["d/ gone é"] == "d/ gone é" and tree["again"] == "new work"
+    assert tree["edited.conflict1"] == "mine" and tree["edited.conflict2"] == "theirs"
+
+
+def test_changing_the_ignores_starts_a_new_record(cloud_lab, row, wait_until):
+    (cloud_lab.a / "f").write_text("1")
+    _sync(row, wait_until)
+    row.profile["ignores"] = ["Name skip", "Name other"]
+    (cloud_lab.a / "g").write_text("2")
+    _sync(row, wait_until)
+    assert _errors(row) == [] and row.current_state() == "idle"
+    assert cloud_lab.tree(cloud_lab.b) == {"f": "1", "g": "2"}
+
+
+def test_deletions_dialog_waits_for_a_running_sync(cloud_lab, qapp, wait_until, monkeypatch):
+    (cloud_lab.a / "f").write_text("1")
+    row = ProfileRow(StubMain(), cloud_lab.profile)
+    row.engine._pending_deletions = {("f", "local")}
+    told = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: told.append(a[2]))
+    monkeypatch.setattr(QMessageBox, "exec", lambda _box: told.append("asked"))
+    row.run_sync()
+    row._open_deletions_dialog()
+    assert len(told) == 1 and "syncing right now" in told[0]
+    wait_until(lambda: row.process is None)
+    row.deleteLater()

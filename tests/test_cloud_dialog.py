@@ -118,13 +118,15 @@ def test_held_deletions_offer_apply_or_bring_back(qapp, cloud_lab, monkeypatch):
     started = []
     monkeypatch.setattr(row.engine, "_start_unison",
                         lambda watch: started.append(row.engine._step))
-    for role, step in ((QMessageBox.ButtonRole.DestructiveRole, "apply"),
-                       (QMessageBox.ButtonRole.AcceptRole, "resync"),
+    for role, step in ((QMessageBox.ButtonRole.DestructiveRole, ""),
+                       (QMessageBox.ButtonRole.AcceptRole, "back"),
                        (QMessageBox.ButtonRole.RejectRole, None)):
         started.clear()
         monkeypatch.setattr(QMessageBox, "exec", lambda _box: 0)
         monkeypatch.setattr(QMessageBox, "clickedButton", lambda box, role=role: next(
             b for b in box.buttons() if box.buttonRole(b) == role))
         row._open_deletions_dialog()
-        assert started == ([step] if step else [])
+        assert started == ([] if step is None else [step])
+        assert row.engine._approved == ({("f", "local")} if step == "" else set())
+        row.engine._approved = set()
         row.engine._step = ""

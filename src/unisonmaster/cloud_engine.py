@@ -2,8 +2,9 @@
 stopping, card states) around a short sequence of rclone runs.
 
 Each run is one step of rclone_cmd.prepare(). A two-way sync is check → sync,
-or mkdir → resync when there is no record of an earlier one. rclone cannot
-wait for changes, so a watch repeats that every poll_secs.
+or mkdir → resync when there is no record of an earlier one. Once the user has
+agreed to the deletions it is check → apply, and to undo them, back → check →
+sync. rclone cannot wait for changes, so a watch repeats that every poll_secs.
 """
 
 import time
@@ -27,6 +28,8 @@ class CloudEngine(SyncEngine):
         super().__init__(view, main, profile)
         self.poll_secs = CLOUD_POLL_SEC
         self._step = ""          # step running now, or to start with next time
+        self._approved: set[tuple[str, str]] = set()  # deletions the user agreed to
+        self._back: dict[str, list[str]] = {}  # side that lost them -> files to bring back
         self._settled = False    # that step is the user's answer, not a routine sync
         self._announced = False  # this sync has its line in the log
         self._live = False       # the watch has completed a round
@@ -41,7 +44,16 @@ class CloudEngine(SyncEngine):
         self._items = 0
 
     def settle(self, step: str):
-        """The next run starts with step: the user's answer about deletions."""
+        """The user's answer, for the next run: "apply" the deletions held back,
+        bring them "back", or "resync" after a side was emptied."""
+        if step == "apply":
+            # not at once: more may have been deleted since they were shown
+            self._approved = set(self._pending_deletions)
+            step = ""
+        elif step == "back":
+            for rel, side in sorted(self._pending_deletions):
+                self._back.setdefault(side, []).append(rel)
+            step = "back" if self._back else ""
         self._step = step
         self._settled = True
 
@@ -52,6 +64,8 @@ class CloudEngine(SyncEngine):
             return "copy"
         if rc.needs_resync(self.profile):
             return "mkdir"
+        if self._approved:
+            return "check"
         # shortcut: a file deleted between the check and the sync right after it
         # goes through unasked (it is in the backups); a planner of our own
         # would be needed to close that gap
@@ -63,7 +77,10 @@ class CloudEngine(SyncEngine):
             return problem, None, []
         self._step = self._step or self._first_step()
         self._sync_start = self._sync_start or time.monotonic()
-        args = rc.prepare(self.profile, self._step)
+        if self._step == "back":
+            args = rc.prepare(self.profile, "back", *self._back.popitem())
+        else:
+            args = rc.prepare(self.profile, self._step)
         self.program = rc.find_rclone()
         self._reset_step()
         proc = QProcess(self)
@@ -146,9 +163,13 @@ class CloudEngine(SyncEngine):
             self._run_failed(code)
         elif self._step == "mkdir":
             self._go_on("resync")
+        elif self._step == "back":
+            self._go_on("back" if self._back else "")  # "" = a sync from the start
         elif self._step == "check" and not self._unchanged:
             held = self._held_deletions_found()
-            if held:
+            if held and held <= self._approved:
+                self._go_on("apply")
+            elif held:
                 self._hold_deletions(held)
             else:
                 self._go_on("sync")
@@ -226,5 +247,7 @@ class CloudEngine(SyncEngine):
     def _cleanup(self, state: str):
         super()._cleanup(state)
         self._step = ""
+        self._approved = set()
+        self._back = {}
         self._sync_start = 0.0
         self._settled = self._announced = self._live = False

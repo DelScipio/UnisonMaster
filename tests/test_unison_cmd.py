@@ -295,16 +295,16 @@ def test_build_argv_never_auto_resolves_conflicts(settings):
 
 def test_build_argv_carries_no_remote_breaking_absolute_paths(settings):
     # a central -backupdir would be interpreted on the remote host; routine
-    # syncs must not send any such path (backups live in destructive reruns
-    # with -backuploc local instead)
+    # syncs must not send any such path
     assert "-backupdir" not in uc.build_argv(PROFILE)
 
 
-def test_backup_args_use_local_copies_only():
-    args = uc.backup_args()
+def test_backup_args_keep_copies_out_of_the_synced_folders():
+    args = uc.backup_args(PROFILE)
     assert "-copyonconflict" not in args  # leaves copies that sync to both sides
-    assert args[args.index("-backuploc") + 1] == "local"
-    assert "-backupdir" not in args
+    assert args[args.index("-backuploc") + 1] == "central"
+    # an absolute path would be taken as one of the server's own
+    assert args[args.index("-backupdir") + 1].startswith(".unison/backup-")
     assert "$VERSION" in args[args.index("-backupprefix") + 1]  # unison exits 3 without it
 
 
@@ -318,3 +318,11 @@ def test_control_dir_skips_folders_that_cannot_share_a_connection(tmp_path, monk
     monkeypatch.setattr(uc, "_holds_sockets", lambda p: "share" not in p.parts and real(p))
     chosen = uc._control_dir()
     assert chosen.parent == tmp_path and chosen.stat().st_mode & 0o777 == 0o700
+
+
+def test_each_pair_has_its_own_backup_folder():
+    one = uc.backup_dir(PROFILE)
+    assert one == uc.backup_dir({**PROFILE, "name": "Renamed", "ignores": ["Name x"]})
+    assert one != uc.backup_dir({**PROFILE, "remote": PROFILE["remote"] + "2"})
+    odd = uc.backup_dir({**PROFILE, "local": "/x/Fotos & vídeos/"})
+    assert odd.isascii() and " " not in odd and odd.count("/") == 1

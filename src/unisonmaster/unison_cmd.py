@@ -1,6 +1,7 @@
 """Shared helpers to build unison/ssh invocations from a profile."""
 
 import glob
+import hashlib
 import os
 import re
 import shutil
@@ -15,8 +16,8 @@ from PySide6.QtCore import QProcess, QProcessEnvironment
 
 from .config import CONFIG_DIR, POLL_INTERVAL_SEC, load_settings
 
-# Reserved prefix for -backuploc local versioned copies. Dotted so backups
-# stay out of sight; globally ignored so they never re-sync (see backup_args).
+# Reserved prefix for versioned copies (see backup_args). Globally ignored, so
+# the ones older versions left next to the files never re-sync.
 BACKUP_PREFIX = ".unison.bak."
 
 # prepended (^) to the client's default cipher list: AES-GCM is much faster
@@ -117,7 +118,10 @@ def _ssh_options(settings: dict) -> str:
 
 def escape_pattern(path: str) -> str:
     """path as a Name/Path pattern that matches just that path."""
-    return re.sub(r"([][\\*?{},])", r"\\\1", path)
+    path = re.sub(r"([][\\*?{},])", r"\\\1", path)
+    # unison trims patterns and splits them at " -> "
+    path = re.sub(r"^ | $", "[ ]", path)
+    return re.sub(r" (?=-> )", "[ ]", path)
 
 
 def add_user_bin_to_path() -> None:
@@ -163,21 +167,36 @@ def preflight(profile: dict) -> str | None:
     return None
 
 
-def backup_args() -> list[str]:
-    """Versioned-copy flags for DESTRUCTIVE reruns only (conflict -force,
-    deletion apply/restore, wipe recovery).
+def backup_dir(profile: dict) -> str:
+    """Where each side keeps the versions this pair takes away, relative to
+    the home folder there. One per pair: in a shared one, files with the same
+    path in two pairs would push out each other's copies."""
+    name = re.sub(r"[^A-Za-z0-9]+", "-", os.path.basename(profile["local"].rstrip("/")))
+    key = hashlib.sha256("\n".join(roots(profile)).encode()).hexdigest()[:8]
+    return f".unison/backup-{name.strip('-')[:30]}-{key}"
 
-    -backuploc local keeps each copy next to its original: no absolute path
-    is ever sent to a remote server (a central -backupdir would be
-    interpreted on the remote host and break or pollute real syncs).
-    Routine syncs never carry these flags, so unchanged files cost nothing.
+
+def backup_args(profile: dict) -> list[str]:
+    """Versioned-copy flags for the runs that may overwrite or delete:
+    conflict -force, deletion apply/restore, wipe recovery, one-way copies.
+
+    -backuploc central keeps the copies in backup_dir() of the side that
+    loses a version (the latest under its own name, older ones with the
+    prefix), and never next to the file: inside a .git folder they
+    break Git (a copy under refs/ is a branch with an invalid name, a renamed
+    .idx makes its pack unreadable). The folder is relative because the server
+    would take an absolute path as one of its own; unison resolves it from
+    where it runs, the home folder (see prepare_unison_process).
+    "Name *" alone skips names that start with a dot, such as .env.
+    Two-way syncs never carry these flags, so unchanged files cost nothing.
     $VERSION in the prefix is mandatory: unison aborts (exit 3) without it.
 
     No -copyonconflict: it adds a second, visible "f (conflict on <date>)"
     copy that the next sync then spreads to both sides.
     """
-    return ["-backup", "Name *",
-            "-backuploc", "local", "-backupprefix", BACKUP_PREFIX + "$VERSION.",
+    return ["-backup", "Name *", "-backup", "Name .*",
+            "-backuploc", "central", "-backupdir", backup_dir(profile),
+            "-backupprefix", BACKUP_PREFIX + "$VERSION.",
             "-maxbackups", "5"]
 
 
@@ -194,7 +213,7 @@ def common_args(profile: dict) -> list[str]:
         args += ["-servercmd", profile["servercmd"]]
     for pattern in profile.get("ignores", []):
         args += ["-ignore", pattern]
-    # Never sync local backup copies (see backup_args); the prefix is
+    # Never sync backup copies (see BACKUP_PREFIX); the prefix is
     # reserved by this tool, so ignoring it cannot hide user files.
     args += ["-ignore", f"Name {BACKUP_PREFIX}*"]
     return args
@@ -215,9 +234,7 @@ def one_way_args(profile: dict) -> list[str]:
     -nodeletion <target> keeps files that exist only there (without it -force
     deletes them). The three flags on the source are a safety net: whatever
     unison decides, it may not touch that side. Overwritten versions go to
-    the target's own ~/.unison/backup (central without -backupdir, so no path
-    is sent) and not next to the file: they are made on every edit and would
-    litter the target's Git repositories.
+    backup_dir() on the target.
     """
     if direction(profile) == "both":
         return []
@@ -226,7 +243,7 @@ def one_way_args(profile: dict) -> list[str]:
         source, target = target, source
     return ["-force", source, "-nodeletion", target,
             "-nodeletion", source, "-nocreation", source, "-noupdate", source,
-            "-backup", "Name *", "-backuploc", "central", "-maxbackups", "5"]
+            *backup_args(profile)]
 
 
 def deletion_guard_args(profile: dict) -> list[str]:
@@ -308,6 +325,10 @@ def prepare_unison_process(
     env, extra, wrapper = process_env_and_sshcmd(profile)
     proc = QProcess(parent)
     proc.setProcessEnvironment(env)
+    # backup_dir() is relative to it, and unison creates only its last level
+    home = os.path.expanduser("~")
+    os.makedirs(os.path.join(home, ".unison"), mode=0o700, exist_ok=True)
+    proc.setWorkingDirectory(home)
     proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
     return proc, wrapper, extra
 

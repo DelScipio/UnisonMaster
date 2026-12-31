@@ -78,6 +78,7 @@ class ProfileRow(QFrame):
         self.profile = profile
         self.engine = self._new_engine()
         self._deletions_dlg: DeletionsDialog | None = None
+        self._resume_watch = False  # a dialog paused the watch, see _paused
         self._git_checked = False
         self.setObjectName("card")
 
@@ -235,7 +236,9 @@ class ProfileRow(QFrame):
             argv = [rclone_cmd.find_rclone(), *rclone_cmd.prepare(self.profile, step)]
         else:
             argv = ["unison", *build_argv(self.profile, watch=False, poll_fallback=False)]
-        QApplication.clipboard().setText(shlex.join(argv))
+        # the backup folder of a one-way copy is relative to the home folder
+        QApplication.clipboard().setText(
+            ("cd && " if "-backupdir" in argv else "") + shlex.join(argv))
         self.main.log(f"Full {'rclone' if cloud else 'unison'} command for "
                       f"{self.display_name()} copied to the clipboard.")
 
@@ -380,6 +383,8 @@ class ProfileRow(QFrame):
 
     def _settle_cloud_deletions(self):
         """The guard of a cloud pair: apply all the held deletions, or none."""
+        if self._blocked():
+            return
         held = sorted(self.engine._pending_deletions)
         here = sum(side == "local" for _rel, side in held)
         name = self.profile["cloud"]
@@ -391,7 +396,8 @@ class ProfileRow(QFrame):
         box.setInformativeText(
             f"Deleted on this computer: {here}. Deleted in {name}: {len(held) - here}.\n\n"
             "Deleting them on the other side too moves those copies to the backups. "
-            "Bringing them back copies them again to the side that lost them. "
+            "Bringing them back copies them again to the side that lost them, unless "
+            "something new is there by now. "
             "Nothing in this pair syncs until you decide.")
         box.setDetailedText("\n".join(
             f"{rel}   (deleted {'on this computer' if side == 'local' else 'in ' + name})"
@@ -404,7 +410,7 @@ class ProfileRow(QFrame):
             box.exec()
             clicked = box.clickedButton()
             if clicked in (apply_btn, back_btn):
-                self.engine.settle("apply" if clicked is apply_btn else "resync")
+                self.engine.settle("apply" if clicked is apply_btn else "back")
         # a watch was just started again by _paused, with the answer
         if clicked in (apply_btn, back_btn) and not watching:
             self.run_sync()
@@ -425,8 +431,8 @@ class ProfileRow(QFrame):
     @contextmanager
     def _paused(self):
         """Take unison off this pair, putting an active watch back after."""
-        watching = self.watch_btn.isChecked()
-        if watching:
+        self._resume_watch = self.watch_btn.isChecked()
+        if self._resume_watch:
             self.stop_watch()
             self.engine.wait_stopped()
         self.engine.hold()
@@ -434,7 +440,7 @@ class ProfileRow(QFrame):
             yield
         finally:
             self.engine.release()
-            if watching:
+            if self._resume_watch:  # unless Stop all was used meanwhile
                 self.start_watch()
 
     def _apply_changes(self, new: dict):
@@ -556,6 +562,14 @@ class ProfileRow(QFrame):
             self.watch_btn.setChecked(False)
         self.engine.stop()
 
+    def stop_everything(self):
+        """Stop all: the watch or sync, and what a dialog is running here."""
+        self._resume_watch = False
+        self.stop_watch()
+        if self._deletions_dlg:
+            self._deletions_dlg.cancel()
+        self.engine.cancel_job()
+
     def _warn_about_git(self):
         """Once per session, when a two-way watch starts on Git repositories."""
         if self._git_checked or direction(self.profile) != "both":
@@ -577,6 +591,8 @@ class ProfileRow(QFrame):
             self.engine._restart_delay = 5
             self.engine._start_unison(watch=True)
         else:
+            if self._deletions_dlg:
+                self._deletions_dlg.forget_watch()
             self.engine.stop()
 
     def stop(self):
@@ -591,11 +607,13 @@ class ProfileRow(QFrame):
             self._settle_cloud_deletions()
             return
         if self._deletions_dlg is not None:
-            self._deletions_dlg.add_deletions(dict(self.engine._pending_deletions))
+            self._deletions_dlg.add_deletions(
+                dict(self.engine._pending_deletions), self.engine.replaced)
             self._deletions_dlg.raise_()
             self._deletions_dlg.activateWindow()
             return
-        dlg = DeletionsDialog(self, dict(self.engine._pending_deletions))
+        dlg = DeletionsDialog(
+            self, dict(self.engine._pending_deletions), self.engine.replaced)
         dlg.finished.connect(self._deletions_dialog_closed)
         self._deletions_dlg = dlg
         dlg.show()  # non-modal: the watch keeps running underneath

@@ -34,11 +34,11 @@ _DIRECTIONS = (
     ("to_remote", "One-way: this computer → server",
      "Copies everything here to the server. Files changed on the server are "
      "OVERWRITTEN with the version from here; their last 5 versions are kept in "
-     "~/.unison/backup on the server. Deletes nothing, and changes nothing here."),
+     "~/.unison/backup-… on the server. Deletes nothing, and changes nothing here."),
     ("to_local", "One-way: server → this computer",
      "Copies everything on the server here. Files changed here are OVERWRITTEN with "
      "the version from the server; their last 5 versions are kept in "
-     "~/.unison/backup here. Deletes nothing, and changes nothing on the server."),
+     "~/.unison/backup-… here. Deletes nothing, and changes nothing on the server."),
 )
 
 # the same three for a cloud account

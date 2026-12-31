@@ -48,7 +48,7 @@ from .deletion_guard import (
     deletion_direction, is_replica_wipe, skipped_deletion_path,
 )
 from .log_model import (
-    FIRST_SYNC, SPINNER_RE, classify, command_summary, fatal_reason, is_detail,
+    FIRST_SYNC, SPINNER_RE, classify, command_summary, fatal_reason, held_change, is_detail,
     offline_reason, progress_of, skipped_conflict_path, summary_counts,
 )
 from .status_text import transfer_activity
@@ -97,6 +97,7 @@ class SyncEngine(QObject):
         self._closed = False            # the app is quitting
         self._on_hold = False           # a dialog is using the replicas
         self.job: QProcess | None = None  # one-shot unison run by such a dialog
+        self.job_cancelled = False      # the user stopped it
         # round bookkeeping, see the transcript at the top of this module
         self._round_open = False        # something happened since the last evaluation
         self._full_scan = True          # this round lists everything pending
@@ -113,6 +114,8 @@ class SyncEngine(QObject):
         # deletion guard: skipped paths seen this round / currently pending /
         # already shown to the user (auto-open only on NEW entries)
         self._held_deletions: list[str] = []
+        self._held_changes: dict[str, tuple[str, str]] = {}  # see held_change()
+        self.replaced: set[str] = set()  # pending: not deleted, but e.g. now a link
         self._pending_deletions: set[tuple[str, str]] = set()
         self._prompted_deletions: set[tuple[str, str]] = set()
 
@@ -184,6 +187,7 @@ class SyncEngine(QObject):
         self._line_buf = ""
         self._decoder.reset()
         self._held_deletions = []
+        self._held_changes = {}
         self._held_conflicts = []
         self._held_log = []
         self._connected = False
@@ -221,6 +225,9 @@ class SyncEngine(QObject):
         if progress:
             self._report_progress(*progress)
             return
+        change = held_change(line)
+        if change:
+            self._held_changes[change[0]] = change[1:]
         s = line.strip()
         if not s:
             return
@@ -380,9 +387,14 @@ class SyncEngine(QObject):
         conflicts, self._held_conflicts = set(self._held_conflicts), []
         self._only_skips = bool(self._round_skips) and not self._round_failed
         self._log_summary()
+        changes, self._held_changes = self._held_changes, {}
         this_round = {
-            (rel, deletion_direction(self.profile["local"], rel)) for rel in held
+            (rel, changes[rel][0] if rel in changes
+             else deletion_direction(self.profile["local"], rel)) for rel in held
         }
+        replaced = {rel for rel in held if changes.get(rel, ("", "deleted"))[1] != "deleted"}
+        self.replaced = replaced | (
+            set() if self._full_scan or self._poll_fallback else self.replaced - set(held))
         if self._full_scan or self._poll_fallback:
             self._pending_deletions = this_round
             if not self._pending_deletions:
@@ -495,6 +507,12 @@ class SyncEngine(QObject):
             proc.kill()
             proc.waitForFinished(1000)
 
+    def cancel_job(self):
+        """Stop all: end a dialog's one-shot run without blocking."""
+        if self.job:
+            self.job_cancelled = True
+            self.job.terminate()
+
     def shutdown(self):
         """stop(), and never start again."""
         self._closed = True
@@ -502,6 +520,10 @@ class SyncEngine(QObject):
 
     def is_busy(self) -> bool:
         return self.process is not None or self._on_hold
+
+    def is_held(self) -> bool:
+        """A dialog is running its own unison on this pair."""
+        return self._on_hold
 
     def hold(self):
         """Keep unison off the replicas while a dialog runs its own unison on
